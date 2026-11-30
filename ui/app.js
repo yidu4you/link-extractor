@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-let state = { tasks: [] }, selected = new Set(), noticeTimer, importingDlc = false, addingUrl = false, resetPending = false;
+let state = { tasks: [] }, selected = new Set(), noticeTimer, importingDlc = false, addingUrl = false, resetPending = false, removePending = false;
 const labels = { pending: '대기', queued: '대기열', resolving: '주소 추출 중', ready: '주소 준비됨', downloading: '다운로드 중', completed: '완료', paused: '일시정지', failed: '실패 · 오류 보기', unsupported: '미지원 호스트' };
 function bytes(n) { if (!n) return '0 B'; const units = ['B','KiB','MiB','GiB','TiB']; const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4); return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`; }
 function notice(message) { $('notice').textContent = message; $('notice').classList.add('show'); clearTimeout(noticeTimer); noticeTimer = setTimeout(() => $('notice').classList.remove('show'), 7000); }
@@ -7,20 +7,21 @@ async function call(method, ...args) { const result = await window.downloader.ca
 function action(id, fn) { $(id).addEventListener('click', () => Promise.resolve().then(fn).catch(e => notice(e.message))); }
 function cell(row, text, className) { const td = document.createElement('td'); if (className) td.className = className; td.textContent = text; row.append(td); return td; }
 function selectionInfo() {
-  const eligible = state.tasks.filter(t => !['completed','unsupported'].includes(t.state));
+  const eligible = state.tasks;
   $('selected-count').textContent = `${eligible.filter(t => selected.has(t.id)).length}개 선택`;
   $('select-all').checked = eligible.length > 0 && eligible.every(t => selected.has(t.id));
   $('select-all').indeterminate = eligible.some(t => selected.has(t.id)) && !$('select-all').checked;
   availability();
 }
 function availability() {
-  const resetBusy = resetPending || state.resetting;
+  const resetBusy = resetPending || removePending || state.resetting;
   const adding = importingDlc || addingUrl;
   $('reset').disabled = resetBusy || adding;
   $('import').disabled = $('empty-import').disabled = adding || resetBusy;
   for (const id of ['url-input', 'url-add', 'url-download']) $(id).disabled = adding || resetBusy;
   for (const id of ['start', 'extract', 'clear', 'directory', 'concurrency']) $(id).disabled = resetBusy;
   $('resume').disabled = resetBusy || !state.tasks.some(t => selected.has(t.id) && ['paused','failed'].includes(t.state) && t.resumeAvailable);
+  $('remove').disabled = resetBusy || adding || !state.tasks.some(t => selected.has(t.id));
 }
 function render(next) {
   state = next;
@@ -37,18 +38,19 @@ function render(next) {
   const waitingDownloads = state.tasks.filter(t => t.state === 'queued' && t.mode === 'download').length;
   const waitingExtracts = state.tasks.filter(t => t.state === 'queued' && t.mode === 'extract').length;
   const available = state.tasks.filter(t => ['pending','ready','paused'].includes(t.state)).length;
-  $('queue-status').textContent = state.resetting ? '목록 초기화 중…'
+  $('queue-status').textContent = state.resetting ? (state.mutation === 'directory' ? '저장 위치 변경 중 · 부분 파일 복사 중…' : state.mutation === 'remove' ? '선택 항목 삭제 중…' : '목록 초기화 중…')
     : state.active || waitingDownloads || waitingExtracts ? `${state.active}개 실행 중 · 다운로드 대기 ${waitingDownloads}개 · 주소 추출 대기 ${waitingExtracts}개`
     : available ? `${available}개 대기 · 선택 후 다운로드 버튼을 눌러 시작하세요`
     : `${state.tasks.length}개 파일 · 실행 중인 작업 없음`;
   const fragment = document.createDocumentFragment();
   for (const t of state.tasks) {
     const row = document.createElement('tr');
-    const checkCell = cell(row, '', 'check'); const check = document.createElement('input'); check.type = 'checkbox'; check.checked = selected.has(t.id); check.disabled = ['completed','unsupported'].includes(t.state); check.setAttribute('aria-label', `${t.filename} 선택`);
+    const checkCell = cell(row, '', 'check'); const check = document.createElement('input'); check.type = 'checkbox'; check.checked = selected.has(t.id); check.disabled = !!state.resetting; check.setAttribute('aria-label', `${t.filename} 선택`);
     check.addEventListener('change', () => { if (check.checked) selected.add(t.id); else selected.delete(t.id); selectionInfo(); }); checkCell.append(check);
     const name = cell(row, ''); const icon = document.createElement('span'); icon.className = 'file-icon'; icon.textContent = '↧'; name.append(icon);
     const filename = document.createElement('div'); filename.className = 'filename'; filename.textContent = t.filename; filename.title = t.filename; name.append(filename);
     const host = document.createElement('div'); host.className = 'host'; host.textContent = new URL(t.url).hostname; name.append(host);
+    const location = document.createElement('div'); location.className = 'save-location'; location.textContent = `저장: ${t.target || t.destinationDirectory || state.directory}`; location.title = location.textContent; name.append(location);
     const resumeText = t.resumeAvailable && ['paused','failed'].includes(t.state) ? `이어받기 가능 · ${bytes(t.bytes)} 저장됨` : t.state === 'downloading' && t.resumeFrom ? `${bytes(t.resumeFrom)} 지점부터 이어받는 중` : t.resumeNote || '';
     if (resumeText) { const info = document.createElement('div'); info.className = 'resume-info'; info.textContent = resumeText; name.append(info); }
     if (t.error) { const error = document.createElement('div'); error.className = 'error'; error.textContent = `${t.stage ? t.stage + ': ' : ''}${t.error}`; error.title = t.error; name.append(error); }
@@ -77,6 +79,18 @@ async function resetQueue() {
     if (!result.canceled) { selected.clear(); render(result.state); notice('이전 DLC 목록과 다운로드 기록을 초기화했습니다.'); }
   } finally { resetPending = false; availability(); }
 }
+async function removeSelected() {
+  const ids = [...selected].filter(id => state.tasks.some(t => t.id === id));
+  if (!ids.length) throw new Error('삭제할 항목을 선택해 주세요.');
+  removePending = true; availability();
+  try {
+    const result = await call('remove', ids);
+    if (!result.canceled) {
+      render(result.state);
+      notice(result.failures.length ? `${result.removed}개 삭제, ${result.failures.length}개는 부분 파일 삭제에 실패해 목록에 남겼습니다.` : `${result.removed}개 항목 삭제 · 완료 파일 보존 · 부분 파일 ${result.deletedPartials}개 삭제`);
+    }
+  } finally { removePending = false; availability(); }
+}
 async function addUrl(startDownload) {
   if (addingUrl || importingDlc || resetPending || state.resetting) return;
   addingUrl = true; availability();
@@ -99,11 +113,12 @@ action('pause', () => call('pause'));
 action('resume', () => call('resume', chosen()));
 action('export', () => call('export-links'));
 action('clear', () => call('clear-completed'));
+action('remove', removeSelected);
 action('reset', resetQueue);
 action('open-folder', () => call('open-directory'));
 action('licenses', () => call('open-licenses'));
 action('diagnostics', () => call('export-diagnostics'));
 $('concurrency').addEventListener('change', async () => { try { await call('concurrency', Number($('concurrency').value)); } catch (e) { notice(e.message); $('concurrency').value = state.concurrency; } });
-$('select-all').addEventListener('change', () => { for (const t of state.tasks) if (!['completed','unsupported'].includes(t.state)) { if ($('select-all').checked) selected.add(t.id); else selected.delete(t.id); } render(state); });
+$('select-all').addEventListener('change', () => { for (const t of state.tasks) { if ($('select-all').checked) selected.add(t.id); else selected.delete(t.id); } render(state); });
 window.downloader.onState(render); window.downloader.onError(notice);
 window.appReady = call('state').then(next => { for (const t of next.tasks) if (!['completed','unsupported'].includes(t.state)) selected.add(t.id); render(next); if (next.warning) notice(next.warning); }).catch(e => { notice(e.message); throw e; });

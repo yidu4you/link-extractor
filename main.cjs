@@ -55,8 +55,23 @@ app.whenReady().then(async () => {
     } finally { importing = false; }
   });
   handle('choose-directory', async () => {
+    if (importing) throw new Error('DLC 가져오기가 끝난 뒤 저장 폴더를 변경해 주세요.');
+    manager.assertNotResetting();
+    if (manager.active.size || manager.tasks.some(t => t.state === 'queued')) throw new Error('다운로드를 일시정지한 뒤 저장 폴더를 변경해 주세요.');
     const result = await dialog.showOpenDialog(win, { title: '다운로드 저장 폴더', properties: ['openDirectory', 'createDirectory'] });
-    if (!result.canceled) manager.configure({ directory: result.filePaths[0] });
+    if (!result.canceled) {
+      let applyToExisting = true;
+      if (manager.tasks.some(t => t.target && t.state !== 'completed')) {
+        const choice = await dialog.showMessageBox(win, {
+          type: 'question', title: '저장 위치 변경', message: '기존 미완료 항목도 새 폴더에서 이어받을까요?',
+          detail: `새 폴더: ${result.filePaths[0]}\n\n미완료 항목에도 적용하면 부분 파일을 새 폴더로 복사합니다. 기존 파일은 보존하며, 크기에 따라 시간이 걸릴 수 있습니다.\n새 다운로드만 선택하면 기존 부분 파일의 저장 위치는 유지합니다.`,
+          buttons: ['취소', '새 다운로드만', '미완료 항목에도 적용'], defaultId: 2, cancelId: 0, noLink: true
+        });
+        if (choice.response === 0) return manager.snapshot();
+        applyToExisting = choice.response === 2;
+      }
+      await manager.changeDirectory(result.filePaths[0], applyToExisting);
+    }
     return manager.snapshot();
   });
   handle('concurrency', count => { manager.configure({ concurrency: count }); });
@@ -70,6 +85,22 @@ app.whenReady().then(async () => {
     await manager.resume(ids);
   });
   handle('clear-completed', () => manager.clearCompleted());
+  handle('remove', async ids => {
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) throw new Error('올바르지 않은 삭제 요청입니다.');
+    if (importing) throw new Error('DLC 가져오기가 끝난 뒤 항목을 삭제해 주세요.');
+    manager.assertNotResetting();
+    const selected = manager.tasks.filter(t => ids.includes(t.id));
+    if (!selected.length) throw new Error('삭제할 항목을 선택해 주세요.');
+    const complete = selected.filter(t => t.state === 'completed').length;
+    const result = await dialog.showMessageBox(win, {
+      type: 'warning', title: '선택 항목 삭제', message: `${selected.length}개 항목을 삭제할까요?`,
+      detail: `완료 항목 ${complete}개: 목록에서만 삭제하고 파일은 남깁니다.\n미완료 항목 ${selected.length - complete}개: 작업을 중지하고 부분 파일(.part)도 삭제합니다.\n삭제한 부분 파일은 복구할 수 없습니다.`,
+      buttons: ['취소', '선택 삭제'], defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (result.response !== 1) return { canceled: true };
+    const removed = await manager.remove(ids);
+    return { canceled: false, ...removed, state: manager.snapshot() };
+  });
   handle('reset', async () => {
     if (importing) throw new Error('DLC 가져오기가 끝난 뒤 목록을 초기화해 주세요.');
     manager.assertNotResetting();
@@ -175,7 +206,7 @@ app.whenReady().then(async () => {
       manager.tasks[2].state = 'failed'; manager.tasks[2].error = '테스트 서버 연결이 종료되었습니다. 다시 시도해 주세요.';
       await win.webContents.executeJavaScript(`window.downloader.call('state').then(result => { render(result.value); document.getElementById('select-all').click(); })`);
       const checked = await win.webContents.executeJavaScript(`document.getElementById('selected-count').textContent`);
-      if (checked !== '6개 선택') throw new Error('Queue selection rendering failed');
+      if (checked !== '7개 선택') throw new Error('Queue selection rendering failed');
       await fs.writeFile(path.join(smokeDirectory, 'queue.png'), (await win.webContents.capturePage()).toPNG());
       const originalDialog = dialog.showMessageBox;
       try {
@@ -185,8 +216,16 @@ app.whenReady().then(async () => {
         dialog.showMessageBox = async () => ({ response: 1 });
         const cleared = await win.webContents.executeJavaScript(`window.downloader.call('reset').then(result => { if (!result.ok) throw new Error(result.error); render(result.value.state); return document.getElementById('files').children.length; })`);
         if (cleared !== 0 || manager.tasks.length !== 0 || !await win.webContents.executeJavaScript(`document.getElementById('reset').textContent.includes('초기화')`)) throw new Error('Reset did not clear the queue UI');
+        manager.add(samples.slice(0, 2)); manager.tasks[0].state = 'completed';
+        await win.webContents.executeJavaScript(`window.downloader.call('state').then(result => { render(result.value); document.getElementById('select-all').click(); if (document.getElementById('remove').disabled || document.querySelector('#files input').disabled) throw new Error('Completed row cannot be selected for removal'); })`);
+        dialog.showMessageBox = async () => ({ response: 0 });
+        const kept = await win.webContents.executeJavaScript(`window.downloader.call('remove', [...selected])`);
+        if (!kept.ok || !kept.value.canceled || manager.tasks.length !== 2) throw new Error('Remove cancellation changed queue');
+        dialog.showMessageBox = async () => ({ response: 1 });
+        const removed = await win.webContents.executeJavaScript(`window.downloader.call('remove', [...selected]).then(result => { if (result.ok) render(result.value.state); return result; })`);
+        if (!removed.ok || removed.value.removed !== 2 || removed.value.preservedCompleted !== 1 || manager.tasks.length) throw new Error('Selected removal IPC failed');
       } finally { dialog.showMessageBox = originalDialog; }
-      console.log('SMOKE_OK: standalone URL, partial-file resume UI/IPC, queue selection and reset');
+      console.log('SMOKE_OK: standalone URL, partial-file resume UI/IPC, queue selection, removal and reset');
       await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
     } catch (e) { console.error(e); app.exit(1); }
   }

@@ -10,6 +10,78 @@ const { decryptDlc, parseDlcXml, resolveFilekeeper, filekeeperUrlToFile } = requ
 const { DownloadManager, safeName } = require('../lib/downloads.cjs');
 const { describeError } = require('../lib/errors.cjs');
 const b64 = s => Buffer.from(s).toString('base64');
+
+test('Folder changes persist and resume copied partials in the chosen directory after reload', async t => {
+  const f = await fixture(t), a = path.join(f.dir, 'a'), b = path.join(f.dir, 'b'), stateFile = path.join(f.dir, 'queue.json');
+  const original = new DownloadManager({ directory: a, stateFile });
+  let restored;
+  try {
+    original.add([{ url: 'https://filekeeper.net/migrate/file', filename: 'file.bin', size: f.data.length }]);
+    const task = original.tasks[0]; await original.allocate(task);
+    const oldPart = task.target + '.part';
+    await fs.writeFile(oldPart, f.data.subarray(0, 32768)); task.bytes = 32768; task.state = 'paused';
+    await original.changeDirectory(b, false);
+    assert.equal(original.tasks[0].target, task.target);
+    original.add([{ url: 'https://filekeeper.net/new/file', filename: 'new.bin' }]);
+    assert.equal(original.tasks[1].destinationDirectory, b);
+    await fs.writeFile(path.join(b, 'file.bin'), 'existing');
+    await original.changeDirectory(b, true);
+    assert.equal(path.basename(original.tasks[0].target), 'file (2).bin');
+    restored = new DownloadManager({ directory: path.join(f.dir, 'default'), stateFile, resolver: async () => f.base + '/file' });
+    await restored.load();
+    assert.equal(restored.directory, b);
+    assert.equal(restored.tasks[0].destinationDirectory, b);
+    await restored.resume([task.id]); await settle(restored, () => restored.active.size === 0);
+    assert.equal(restored.tasks[0].state, 'completed');
+    assert.deepEqual(await fs.readFile(restored.tasks[0].target), f.data);
+    assert.equal(f.ranges[0], 32768);
+    assert.deepEqual(await fs.readFile(oldPart), f.data.subarray(0, 32768));
+    assert.equal(await fs.readFile(path.join(b, 'file.bin'), 'utf8'), 'existing');
+  } finally { await original.shutdown(); if (restored) await restored.shutdown(); }
+});
+
+test('Missing partial never resumes to a default path', async t => {
+  const f = await fixture(t), manager = new DownloadManager({ directory: f.dir });
+  try {
+    manager.add([{ url: 'https://filekeeper.net/missing/file', filename: 'missing.bin' }]);
+    const task = manager.tasks[0]; await manager.allocate(task); task.bytes = 100; task.state = 'paused';
+    await fs.unlink(task.target + '.part');
+    await assert.rejects(manager.resume([task.id]), /부분 파일을 찾지/);
+    assert.equal(manager.active.size, 0);
+    await assert.rejects(fs.stat(task.target + '.part'), { code: 'ENOENT' });
+  } finally { await manager.shutdown(); }
+});
+
+test('Removal keeps completed files, deletes active partials and queued rows, and continues remaining queue', async t => {
+  const f = await fixture(t), stateFile = path.join(f.dir, 'queue.json');
+  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  try {
+    manager.configure({ concurrency: 1 });
+    manager.add([0,1,2,3].map(i => ({ url: `https://filekeeper.net/remove${i}/file`, filename: `remove${i}.bin`, size: f.data.length })));
+    const [done, active, queued, remaining] = manager.tasks;
+    done.target = path.join(f.dir, done.filename); done.state = 'completed'; await fs.writeFile(done.target, 'keep');
+    manager.start([active.id, queued.id, remaining.id]); await settle(manager, () => active.bytes > 16384);
+    const partial = active.target + '.part';
+    const result = await manager.remove([done.id, active.id, queued.id]);
+    assert.equal(result.removed, 3); assert.equal(result.deletedPartials, 1); assert.equal(result.preservedCompleted, 1); assert.deepEqual(result.failures, []);
+    assert.equal(await fs.readFile(done.target, 'utf8'), 'keep');
+    await assert.rejects(fs.stat(partial), { code: 'ENOENT' });
+    await settle(manager, () => manager.active.size === 0);
+    assert.equal(manager.tasks.length, 1); assert.equal(remaining.state, 'completed');
+    await manager.save(); assert.equal(JSON.parse(await fs.readFile(stateFile)).tasks.length, 1);
+  } finally { await manager.shutdown(); }
+});
+
+test('Failed partial deletion retains the row for retry without deleting directories', async t => {
+  const f = await fixture(t), manager = new DownloadManager({ directory: f.dir });
+  try {
+    manager.add([{ url: 'https://filekeeper.net/deletefail/file', filename: 'locked.bin' }]);
+    const task = manager.tasks[0]; task.target = path.join(f.dir, 'locked.bin'); await fs.mkdir(task.target + '.part');
+    const result = await manager.remove([task.id]);
+    assert.equal(result.removed, 0); assert.equal(result.failures.length, 1); assert.equal(manager.tasks[0].state, 'failed');
+    assert.ok((await fs.stat(task.target + '.part')).isDirectory());
+  } finally { await manager.shutdown(); }
+});
 const xml = `<dlc><content><package name="${b64('Test')}"><file><url>${b64('https://filekeeper.net/abc/test.bin')}</url><filename>${b64('test.bin')}</filename><size>${b64('262144')}</size></file></package></content></dlc>`;
 function encrypt(input, key, iv) { const c = crypto.createCipheriv('aes-128-cbc', key, iv); c.setAutoPadding(false); return Buffer.concat([c.update(input), c.final()]); }
 test('DLC decrypts through key exchange and parses XML without executing entities', async () => {
