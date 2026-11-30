@@ -64,12 +64,22 @@ async function fixture(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dlc-app-test-'));
   const data = crypto.randomBytes(262144); let active = 0, peak = 0; const ranges = [];
   const server = http.createServer((req, res) => {
-    active++; peak = Math.max(peak, active); res.once('close', () => active--);
+    active++; peak = Math.max(peak, active);
+    let counted = true;
+    const release = () => { if (counted) { counted = false; active--; } };
+    res.once('finish', release); res.once('close', release);
     const start = Number(req.headers.range?.match(/bytes=(\d+)-/)?.[1] || 0); ranges.push(start);
     if (req.url === '/html') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('not a file'); return; }
     res.writeHead(start ? 206 : 200, { 'Content-Type': 'application/octet-stream', 'Content-Length': data.length - start, ...(start ? { 'Content-Range': `bytes ${start}-${data.length - 1}/${data.length}` } : {}), ETag: '"fixture-v1"' });
     let offset = start;
-    const send = () => { if (res.destroyed) return; if (offset >= data.length) { res.end(); return; } const end = Math.min(offset + 8192, data.length); res.write(data.subarray(offset, end)); offset = end; setTimeout(send, 6); }; send();
+    const send = () => {
+      if (res.destroyed) return;
+      const end = Math.min(offset + 8192, data.length), chunk = data.subarray(offset, end);
+      offset = end;
+      // End on the final byte: a Content-Length client need not wait for a later close event.
+      if (offset >= data.length) { res.end(chunk); return; }
+      res.write(chunk); setTimeout(send, 6);
+    }; send();
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); });
@@ -197,6 +207,8 @@ for (const firstMode of ['extract', 'download']) {
     const f = await fixture(t); let release; let resolving = 0;
     const gate = new Promise(resolve => { release = resolve; });
     const manager = new DownloadManager({ directory: f.dir, resolver: async () => { resolving++; await gate; return f.base + '/file'; } });
+    let peakSlots = 0;
+    manager.on('change', () => { peakSlots = Math.max(peakSlots, manager.active.size); });
     try {
       manager.add(Array.from({ length: 15 }, (_, i) => ({ url: `https://filekeeper.net/batch${i}/test.bin`, filename: `batch${i}.bin`, size: f.data.length })));
       const ids = manager.tasks.map(t => t.id);
@@ -206,7 +218,7 @@ for (const firstMode of ['extract', 'download']) {
       release();
       await settle(manager, () => manager.active.size === 0);
       assert.deepEqual(manager.tasks.map(t => t.state), Array(15).fill('completed'));
-      assert.equal(f.ranges.length, 15); assert.ok(f.peak() <= 6);
+      assert.equal(f.ranges.length, 15); assert.equal(peakSlots, 6); assert.ok(f.peak() <= 6);
     } finally { release(); await manager.shutdown(); }
   });
 }
@@ -247,6 +259,8 @@ test('A failed file releases its slot and the rest of a 21-file queue completes 
     if (url.includes('/broken/')) throw new Error('Test file unavailable');
     return f.base + '/file';
   } });
+  let peakSlots = 0;
+  manager.on('change', () => { peakSlots = Math.max(peakSlots, manager.active.size); });
   try {
     manager.add(Array.from({ length: 21 }, (_, i) => ({ url: `https://filekeeper.net/${i === 0 ? 'broken' : i}/test`, filename: `queue${i}.bin`, size: f.data.length })));
     manager.start(manager.tasks.map(t => t.id));
@@ -254,6 +268,6 @@ test('A failed file releases its slot and the rest of a 21-file queue completes 
     assert.equal(manager.tasks[0].state, 'failed');
     assert.equal(manager.tasks.filter(t => t.state === 'completed').length, 20);
     assert.equal(manager.tasks.filter(t => t.state === 'queued').length, 0);
-    assert.ok(f.peak() <= 6);
+    assert.equal(peakSlots, 6); assert.ok(f.peak() <= 6);
   } finally { await manager.shutdown(); }
 });
