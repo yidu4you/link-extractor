@@ -38,6 +38,24 @@ test('Resolver stops at CAPTCHA and rejects foreign redirects', async () => {
   await assert.rejects(resolveFilekeeper('https://filekeeper.net/abc', { fetchImpl: async () => new Response('<div id="download-countdown" data-has-captcha="true"></div>') }), /CAPTCHA/);
   await assert.rejects(resolveFilekeeper('https://filekeeper.net/abc', { fetchImpl: async () => new Response(null, { status: 302, headers: { location: 'https://elsewhere.example/download' } }) }), /예상하지/);
 });
+test('Filekeeper accepts its fetchio CDN and rejects lookalike servers and insecure URLs', async () => {
+  async function resolve(location) {
+    return resolveFilekeeper('https://filekeeper.net/abc/test.bin', { wait: async () => {}, fetchImpl: async (_url, options) => {
+      if (options.method === 'POST') return new Response(null, { status: 302, headers: { location } });
+      return new Response('<div id="download-countdown" data-countdown="0" data-code="abc"></div>');
+    } });
+  }
+  const cdn = 'https://edge01.fetchio.cc/d/test-token/archive.part01.rar';
+  assert.equal(await resolve(cdn), cdn);
+  await assert.rejects(resolve('https://fetchio.cc.evil.example/d/test'), /지원하지 않는 파일 서버/);
+  await assert.rejects(resolve('https://evilfetchio.cc/d/test'), /지원하지 않는 파일 서버/);
+  await assert.rejects(resolve('http://edge01.fetchio.cc/d/test'), /지원하지 않는 파일 서버/);
+  await assert.rejects(resolve('https://unrecognized.example/d/private-token'), error => {
+    assert.match(error.message, /https:\/\/unrecognized.example/);
+    assert.ok(!error.message.includes('private-token'));
+    return true;
+  });
+});
 async function settle(manager, predicate, timeout = 7000) {
   const started = Date.now();
   while (!predicate()) { if (Date.now() - started > timeout) throw new Error(`Timed out: ${JSON.stringify(manager.snapshot())}`); await new Promise(r => setTimeout(r, 15)); }
