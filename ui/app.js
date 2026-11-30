@@ -81,6 +81,7 @@ action('export', () => call('export-links'));
 action('clear', () => call('clear-completed'));
 action('reset', resetQueue);
 action('open-folder', () => call('open-directory'));
+action('licenses', () => call('open-licenses'));
 action('diagnostics', () => call('export-diagnostics'));
 $('concurrency').addEventListener('change', async () => { try { await call('concurrency', Number($('concurrency').value)); } catch (e) { notice(e.message); $('concurrency').value = state.concurrency; } });
 $('select-all').addEventListener('change', () => { for (const t of state.tasks) if (!['completed','unsupported'].includes(t.state)) { if ($('select-all').checked) selected.add(t.id); else selected.delete(t.id); } render(state); });

@@ -92,6 +92,10 @@ app.whenReady().then(async () => {
     await fs.mkdir(manager.directory, { recursive: true });
     const error = await shell.openPath(manager.directory); if (error) throw new Error(error);
   });
+  handle('open-licenses', async () => {
+    const directory = app.isPackaged ? path.join(process.resourcesPath, 'licenses') : __dirname;
+    const error = await shell.openPath(directory); if (error) throw new Error(error);
+  });
   handle('export-links', async () => {
     const files = manager.tasks.filter(t => t.directUrl);
     if (!files.length) throw new Error('먼저 직접 주소를 추출해 주세요.');

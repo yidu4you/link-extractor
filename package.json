@@ -3,7 +3,7 @@
   "productName": "DLC Downloader",
   "version": "0.0.1",
   "description": "DLC link extraction and concurrent Windows downloads",
-  "author": "Local tools",
+  "author": "yidu4you",
   "license": "MIT",
   "private": true,
   "main": "main.cjs",
@@ -15,7 +15,8 @@
     "test": "node --test test/core.test.cjs",
     "test:runtime": "node scripts/test-runtime.cjs",
     "smoke": "electron . --smoke-test",
-    "prebuild": "node -e \"require('electron')\"",
+    "prebuild": "node scripts/generate-notices.cjs",
+    "verify:package": "node scripts/verify-package.cjs",
     "build": "electron-builder --win portable --x64"
   },
   "dependencies": {
@@ -31,6 +32,15 @@
     "directories": {
       "output": "dist"
     },
+    "extraResources": [
+      { "from": "LICENSE", "to": "licenses/LICENSE.txt" },
+      { "from": "THIRD_PARTY_NOTICES.txt", "to": "licenses/THIRD_PARTY_NOTICES.txt" },
+      { "from": "THIRD_PARTY_SOURCES.md", "to": "licenses/THIRD_PARTY_SOURCES.md" },
+      { "from": "USAGE_NOTICE.md", "to": "licenses/USAGE_NOTICE.md" },
+      { "from": "third-party-licenses", "to": "licenses/third-party-licenses" },
+      { "from": "node_modules/electron/dist/LICENSE", "to": "licenses/LICENSE.electron.txt" },
+      { "from": "node_modules/electron/dist/LICENSES.chromium.html", "to": "licenses/LICENSES.chromium.html" }
+    ],
     "files": [
       "main.cjs",
       "preload.cjs",

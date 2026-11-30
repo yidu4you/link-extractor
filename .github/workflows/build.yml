@@ -53,10 +53,16 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           ELECTRON_BUILDER_COMPRESSION_LEVEL: '3'
+      - run: npm run verify:package
+      - name: Package license notices
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          Compress-Archive -Path dist/win-unpacked/resources/licenses/* -DestinationPath "dist/Licenses-$version.zip"
       - name: SHA-256 checksum
         shell: pwsh
         run: |
-          Get-ChildItem dist/*.exe | ForEach-Object {
+          Get-ChildItem dist/* -File | Where-Object { $_.Extension -in '.exe', '.zip' } | ForEach-Object {
             $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
           } | Set-Content -Encoding utf8 dist/SHA256SUMS.txt
@@ -65,6 +71,7 @@ jobs:
           name: DLC-Downloader-Windows-x64
           path: |
             dist/*.exe
+            dist/Licenses-*.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
   release:
@@ -108,7 +115,7 @@ jobs:
               echo '변경 불가 릴리즈는 교체할 수 없습니다.' >&2
               exit 1
             fi
-            gh release upload "$RELEASE_TAG" artifacts/*.exe artifacts/SHA256SUMS.txt --clobber
+            gh release upload "$RELEASE_TAG" artifacts/*.exe artifacts/Licenses-*.zip artifacts/SHA256SUMS.txt --clobber
             if [[ "$existing_sha" != "$RELEASE_SHA" ]]; then
               gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$RELEASE_TAG" -f sha="$RELEASE_SHA" -F force=true
             fi
@@ -119,7 +126,7 @@ jobs:
           fi
           extra=()
           if [[ "$RELEASE_TAG" == *-* ]]; then extra+=(--prerelease); fi
-          gh release create "$RELEASE_TAG" artifacts/*.exe artifacts/SHA256SUMS.txt \
+          gh release create "$RELEASE_TAG" artifacts/*.exe artifacts/Licenses-*.zip artifacts/SHA256SUMS.txt \
             --target "$RELEASE_SHA" --title "DLC Downloader $RELEASE_TAG" \
             --generate-notes --draft "${extra[@]}"
           gh release edit "$RELEASE_TAG" --draft=false

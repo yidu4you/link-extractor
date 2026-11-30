@@ -2,6 +2,12 @@
 
 Windows용 DLC 복호화·직접 다운로드 주소 추출·동시 다운로드 앱입니다.
 
+## 라이선스와 사용 범위
+
+자체 코드·에셋은 [MIT License](LICENSE)로 제공합니다. 사용·수정·재배포 시 해당 저작권 및 허락 고지를 보존하세요. 다운로드 대상 콘텐츠의 권리는 이 소프트웨어 라이선스와 별개입니다. [사용 안내](USAGE_NOTICE.md), [제3자 고지](THIRD_PARTY_NOTICES.txt), [소스 안내](THIRD_PARTY_SOURCES.md), [GitHub 정책 검토](POLICY_REVIEW.md)를 참고하세요. GitHub 또는 호스팅 서비스의 공식·승인 제품을 의미하지 않습니다.
+
+앱 하단 **라이선스**에서 동봉된 고지 폴더를 열 수 있으며, Release의 `Licenses-0.0.1.zip`에서도 원문을 받을 수 있습니다. Electron·Chromium·휴대용 래퍼의 개별 라이선스는 앱의 MIT로 대체되지 않습니다.
+
 ## 사용 방법
 
 1. [Releases](https://github.com/yidu4you/link-extractor/releases)에서 최신 `DLC-Downloader-버전-x64.exe`를 내려받아 실행합니다. 설치가 필요 없는 휴대용 앱입니다.
@@ -57,12 +63,12 @@ npm run smoke
 npm run build
 ```
 
-실행 파일은 `dist/`에 생성됩니다. 코드 서명을 적용하지 않은 개인용 빌드입니다.
+실행 파일은 `dist/`에 생성됩니다. 코드 서명을 적용하지 않은 개인용 빌드입니다. 빌드 전에 설치된 런타임 패키지의 라이선스 고지를 생성하고, `npm run verify:package`로 고지 파일이 배포물에 원문 그대로 포함됐는지 확인합니다.
 
 ## GitHub 자동 빌드 / 릴리즈
 
 - `main` 커밋과 Pull Request: 테스트 및 Windows EXE 빌드 → Actions 실행 결과의 `DLC-Downloader-Windows-x64` 아티팩트에 보관합니다.
-- `v`로 시작하는 태그 푸시: 테스트와 빌드가 모두 통과하면 GitHub Release에 EXE와 `SHA256SUMS.txt`를 첨부합니다.
+- `v`로 시작하는 태그 푸시: 테스트와 빌드가 모두 통과하면 GitHub Release에 EXE, `Licenses-버전.zip`, `SHA256SUMS.txt`를 첨부합니다.
 - 수동 실행: Actions → **Windows build and release** → **Run workflow**에서 `publish_release`를 선택하면 릴리즈까지 발행합니다. 선택하지 않으면 빌드만 수행합니다.
 - 태그와 `package.json` 버전이 일치해야 합니다. 수동 실행의 `release_tag`는 비우면 `v` + 현재 버전이 됩니다.
 - 동일 버전을 다시 게시하려면 수동 실행에서 `publish_release`와 `replace_existing`을 함께 선택하세요. 기존 EXE·체크섬을 교체하고 태그도 빌드한 소스 커밋으로 갱신합니다. 기본값으로는 기존 릴리즈를 덮어쓰지 않습니다.

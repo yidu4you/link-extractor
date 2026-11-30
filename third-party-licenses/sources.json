@@ -1,0 +1,12 @@
+{
+  "@nodable/entities@3.1.0": {
+    "file": "nodable-entities-MIT.txt",
+    "source": "https://github.com/nodable/val-parsers/blob/ac48e7ea591da372be023a481875c747535812b3/LICENSE",
+    "gitBlob": "561468f111a66df52cc0f1934642bb9fdd22a212"
+  },
+  "dlc-decrypter@0.2.1": {
+    "file": "dlc-decrypter-MIT.txt",
+    "source": "https://github.com/Athe81/dlc-decoder/blob/master/LICENSE",
+    "gitBlob": "5bdd8c51aeb7d87c0dfd075e866f7ab423d6f750"
+  }
+}
