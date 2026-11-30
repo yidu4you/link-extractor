@@ -1,0 +1,104 @@
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { decryptDlc, webUrl } = require('./lib/links.cjs');
+const { DownloadManager } = require('./lib/downloads.cjs');
+
+const smoke = process.argv.includes('--smoke-test');
+const smokeDirectory = path.join(process.cwd(), 'test-output');
+if (smoke) app.setPath('userData', path.join(smokeDirectory, 'profile'));
+let win, manager, closing = false, importing = false;
+const localPage = path.join(__dirname, 'ui', 'index.html');
+function trusted(event) {
+  if (event.sender !== win?.webContents || event.senderFrame !== win?.webContents.mainFrame) throw new Error('요청 출처를 확인할 수 없습니다.');
+}
+function handle(name, fn) {
+  ipcMain.handle(name, async (event, ...args) => {
+    trusted(event);
+    try { return { ok: true, value: await fn(...args) }; }
+    catch (e) { return { ok: false, error: e.message }; }
+  });
+}
+app.whenReady().then(async () => {
+  manager = new DownloadManager({ directory: path.join(app.getPath('downloads'), 'DLC Downloader'), stateFile: path.join(app.getPath('userData'), 'queue.json') });
+  await manager.load();
+  win = new BrowserWindow({ width: 1260, height: 840, minWidth: 960, minHeight: 650, title: 'DLC Downloader', backgroundColor: '#f4f6fa', show: !smoke, webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+  win.removeMenu();
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', e => e.preventDefault());
+  win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  manager.on('change', state => { if (!win.isDestroyed()) win.webContents.send('queue-state', state); });
+  manager.on('storage-error', message => { if (!win.isDestroyed()) win.webContents.send('app-error', `목록 저장 오류: ${message}`); });
+  handle('state', () => manager.snapshot());
+  handle('import-dlc', async () => {
+    if (importing) throw new Error('다른 DLC 파일을 읽고 있습니다.');
+    importing = true;
+    try {
+      const choice = await dialog.showOpenDialog(win, { title: 'DLC 파일 가져오기', filters: [{ name: 'Download Link Container', extensions: ['dlc'] }], properties: ['openFile', 'multiSelections'] });
+      if (choice.canceled) return { added: 0, canceled: true };
+      let added = 0;
+      for (const file of choice.filePaths) {
+        if ((await fs.stat(file)).size > 16 * 1024 * 1024) throw new Error('DLC 파일은 16 MB 이하여야 합니다.');
+        added += manager.add(await decryptDlc(await fs.readFile(file, 'utf8')));
+      }
+      return { added };
+    } finally { importing = false; }
+  });
+  handle('choose-directory', async () => {
+    const result = await dialog.showOpenDialog(win, { title: '다운로드 저장 폴더', properties: ['openDirectory', 'createDirectory'] });
+    if (!result.canceled) manager.configure({ directory: result.filePaths[0] });
+    return manager.snapshot();
+  });
+  handle('concurrency', count => { manager.configure({ concurrency: count }); });
+  handle('start', (ids, mode) => {
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string') || !['download','extract'].includes(mode)) throw new Error('올바르지 않은 작업 요청입니다.');
+    manager.start(ids, mode);
+  });
+  handle('pause', () => manager.pause(manager.tasks.map(t => t.id)));
+  handle('clear-completed', () => manager.clearCompleted());
+  handle('open-original', async id => {
+    const task = manager.tasks.find(t => t.id === id);
+    if (!task) return;
+    const url = webUrl(task.url);
+    await shell.openExternal(url.href);
+  });
+  handle('open-directory', async () => {
+    await fs.mkdir(manager.directory, { recursive: true });
+    const error = await shell.openPath(manager.directory); if (error) throw new Error(error);
+  });
+  handle('export-links', async () => {
+    const files = manager.tasks.filter(t => t.directUrl);
+    if (!files.length) throw new Error('먼저 직접 주소를 추출해 주세요.');
+    const result = await dialog.showSaveDialog(win, { title: '직접 주소 내보내기', defaultPath: 'direct-links.txt', filters: [{ name: '텍스트 목록', extensions: ['txt'] }, { name: '파일 정보 JSON', extensions: ['json'] }] });
+    if (result.canceled) return;
+    await fs.writeFile(result.filePath, result.filePath.toLowerCase().endsWith('.json') ? JSON.stringify(files.map(({ filename, size, url, directUrl, resolvedAt }) => ({ filename, size, url, directUrl, resolvedAt })), null, 2) : files.map(t => t.directUrl).join('\r\n'), 'utf8');
+  });
+  win.on('close', event => {
+    if (closing) return;
+    event.preventDefault(); closing = true;
+    manager.shutdown().catch(() => {}).finally(() => { win.destroy(); app.quit(); });
+  });
+  await win.loadFile(localPage);
+  if (smoke) {
+    try {
+      await win.webContents.executeJavaScript('window.appReady');
+      const text = await win.webContents.executeJavaScript('document.body.innerText');
+      if (!text.includes('DLC Downloader') || !text.includes('DLC 가져오기')) throw new Error('UI did not initialize');
+      await fs.mkdir(smokeDirectory, { recursive: true });
+      await fs.writeFile(path.join(smokeDirectory, 'app.png'), (await win.webContents.capturePage()).toPNG());
+      const samples = Array.from({ length: 7 }, (_, i) => ({ url: `https://filekeeper.net/smoke${i}/example.part${i + 1}.zip`, filename: `Example Archive.part${String(i + 1).padStart(2, '0')}.zip`, size: 2147483648 }));
+      manager.add(samples);
+      manager.tasks[0].state = 'completed'; manager.tasks[0].bytes = samples[0].size;
+      manager.tasks[1].state = 'paused'; manager.tasks[1].bytes = 825000000;
+      manager.tasks[2].state = 'failed'; manager.tasks[2].error = '테스트 서버 연결이 종료되었습니다. 다시 시도해 주세요.';
+      await win.webContents.executeJavaScript(`window.downloader.call('state').then(result => { render(result.value); document.getElementById('select-all').click(); })`);
+      const checked = await win.webContents.executeJavaScript(`document.getElementById('selected-count').textContent`);
+      if (checked !== '6개 선택') throw new Error('Queue selection rendering failed');
+      await fs.writeFile(path.join(smokeDirectory, 'queue.png'), (await win.webContents.capturePage()).toPNG());
+      console.log('SMOKE_OK: renderer, preload IPC, initial queue and screenshot');
+      manager.tasks = []; // Do not retain synthetic smoke rows.
+      await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
+    } catch (e) { console.error(e); app.exit(1); }
+  }
+}).catch(e => { console.error(e); app.exit(1); });
+app.on('window-all-closed', () => app.quit());

@@ -1,0 +1,113 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const http = require('node:http');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const { once } = require('node:events');
+const { decryptDlc, parseDlcXml, resolveFilekeeper } = require('../lib/links.cjs');
+const { DownloadManager, safeName } = require('../lib/downloads.cjs');
+const b64 = s => Buffer.from(s).toString('base64');
+const xml = `<dlc><content><package name="${b64('Test')}"><file><url>${b64('https://filekeeper.net/abc/test.bin')}</url><filename>${b64('test.bin')}</filename><size>${b64('262144')}</size></file></package></content></dlc>`;
+function encrypt(input, key, iv) { const c = crypto.createCipheriv('aes-128-cbc', key, iv); c.setAutoPadding(false); return Buffer.concat([c.update(input), c.final()]); }
+test('DLC decrypts through key exchange and parses XML without executing entities', async () => {
+  const key = crypto.randomBytes(16); const data = Buffer.from(b64(xml));
+  const padded = Buffer.alloc(Math.ceil(data.length / 16) * 16); data.copy(padded);
+  const content = encrypt(padded, key, key).toString('base64') + 'A'.repeat(88);
+  const rc = encrypt(key, Buffer.from('cb99b5cbc24db398'), Buffer.from('9bc24cb995cb8db3')).toString('base64');
+  const files = await decryptDlc(content, { fetchImpl: async url => { assert.equal(new URL(url).searchParams.get('data'), 'A'.repeat(88)); return new Response(`<rc>${rc}</rc>`); } });
+  assert.equal(files[0].size, 262144); assert.equal(files[0].filename, 'test.bin');
+  assert.throws(() => parseDlcXml('<!DOCTYPE x [<!ENTITY y SYSTEM "file:///x">]><x/>'));
+});
+test('Filekeeper resolver preserves redirect cookies and follows advertised countdown and form', async () => {
+  let count = 0, waited;
+  const fetchImpl = async (url, options) => {
+    count++;
+    if (count === 1) return new Response(null, { status: 302, headers: { location: '/download', 'set-cookie': 'file_code=abc; Path=/; Secure' } });
+    assert.match(options.headers.Cookie, /file_code=abc/);
+    if (count === 2) return new Response('<div id="download-countdown" data-countdown="5" data-code="abc" data-has-captcha="false" data-has-password="false"></div>');
+    assert.equal(options.method, 'POST'); assert.equal(options.body.get('op'), 'download2'); assert.equal(options.body.get('id'), 'abc');
+    return new Response(null, { status: 302, headers: { location: 'https://fs2.filekeeper.net:8443/d/token/test.bin' } });
+  };
+  assert.match(await resolveFilekeeper('https://filekeeper.net/abc/test.bin', { fetchImpl, wait: async ms => { waited = ms; } }), /fs2\.filekeeper/);
+  assert.equal(waited, 5000); assert.equal(count, 3);
+});
+test('Resolver stops at CAPTCHA and rejects foreign redirects', async () => {
+  await assert.rejects(resolveFilekeeper('https://filekeeper.net/abc', { fetchImpl: async () => new Response('<div id="download-countdown" data-has-captcha="true"></div>') }), /CAPTCHA/);
+  await assert.rejects(resolveFilekeeper('https://filekeeper.net/abc', { fetchImpl: async () => new Response(null, { status: 302, headers: { location: 'https://elsewhere.example/download' } }) }), /예상하지/);
+});
+async function settle(manager, predicate, timeout = 7000) {
+  const started = Date.now();
+  while (!predicate()) { if (Date.now() - started > timeout) throw new Error(`Timed out: ${JSON.stringify(manager.snapshot())}`); await new Promise(r => setTimeout(r, 15)); }
+}
+async function fixture(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dlc-app-test-'));
+  const data = crypto.randomBytes(262144); let active = 0, peak = 0; const ranges = [];
+  const server = http.createServer((req, res) => {
+    active++; peak = Math.max(peak, active); res.once('close', () => active--);
+    const start = Number(req.headers.range?.match(/bytes=(\d+)-/)?.[1] || 0); ranges.push(start);
+    if (req.url === '/html') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('not a file'); return; }
+    res.writeHead(start ? 206 : 200, { 'Content-Type': 'application/octet-stream', 'Content-Length': data.length - start, ...(start ? { 'Content-Range': `bytes ${start}-${data.length - 1}/${data.length}` } : {}), ETag: '"fixture-v1"' });
+    let offset = start;
+    const send = () => { if (res.destroyed) return; if (offset >= data.length) { res.end(); return; } const end = Math.min(offset + 8192, data.length); res.write(data.subarray(offset, end)); offset = end; setTimeout(send, 6); }; send();
+  });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); await fs.rm(dir, { recursive: true, force: true }); });
+  return { dir, data, base: `http://127.0.0.1:${server.address().port}`, ranges, peak: () => peak };
+}
+test('Queue enforces concurrency, pauses, resumes after reload, and preserves existing files', async t => {
+  const f = await fixture(t); const stateFile = path.join(f.dir, 'queue.json');
+  let manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  manager.configure({ concurrency: 2 });
+  manager.add([0,1,2].map(i => ({ url: `https://filekeeper.net/code${i}/test.bin`, filename: 'test.bin', size: f.data.length })));
+  await fs.writeFile(path.join(f.dir, 'test.bin'), 'existing');
+  manager.start(manager.tasks.map(t => t.id));
+  await settle(manager, () => manager.tasks.some(t => t.bytes > 20000));
+  await manager.shutdown();
+  const partial = manager.tasks.filter(t => t.target); assert.ok(partial.length >= 1);
+  manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  await manager.load(); manager.start(manager.tasks.map(t => t.id));
+  await settle(manager, () => manager.tasks.every(t => t.state === 'completed'));
+  assert.ok(f.peak() <= 2); assert.ok(f.ranges.some(n => n > 0));
+  for (const task of manager.tasks) assert.deepEqual(await fs.readFile(task.target), f.data);
+  assert.equal(await fs.readFile(path.join(f.dir, 'test.bin'), 'utf8'), 'existing');
+  assert.equal(new Set(manager.tasks.map(t => t.target)).size, 3);
+  await manager.shutdown();
+});
+test('HTML responses fail without creating a completed file; extraction does not download', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/html' });
+  manager.add([{ url: 'https://filekeeper.net/abc/test', filename: '..\\CON.txt', size: 100 }]);
+  manager.start(manager.tasks.map(t => t.id), 'extract'); await settle(manager, () => manager.tasks[0].state === 'ready');
+  assert.equal(manager.tasks[0].target, '');
+  manager.start(manager.tasks.map(t => t.id)); await settle(manager, () => manager.tasks[0].state === 'failed');
+  assert.match(manager.tasks[0].error, /안내 페이지/);
+  assert.equal(safeName('../../CON.txt'), 'file_CON.txt');
+  await manager.shutdown();
+});
+test('Filekeeper concurrency is limited to six', () => {
+  const manager = new DownloadManager({ directory: '.' });
+  assert.equal(manager.concurrency, 6);
+  assert.throws(() => manager.configure({ concurrency: 7 }), /1~6/);
+  assert.throws(() => manager.configure({ concurrency: 0 }), /1~6/);
+});
+test('Server ignoring Range restarts the partial file instead of appending', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file', fetchImpl: (url, options) => fetch(url, { ...options, headers: {} }) });
+  manager.add([{ url: 'https://filekeeper.net/restart/test', filename: 'restart.bin', size: f.data.length }]);
+  const task = manager.tasks[0]; await manager.allocate(task);
+  await fs.writeFile(task.target + '.part', f.data.subarray(0, 1000));
+  manager.start([task.id]); await settle(manager, () => ['completed','failed'].includes(task.state));
+  assert.equal(task.state, 'completed'); assert.deepEqual(await fs.readFile(task.target), f.data);
+  await manager.shutdown();
+});
+test('A completed partial file is finalized after a validated 416 response', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => 'https://example.test/file', fetchImpl: async () => new Response(null, { status: 416, headers: { 'content-range': `bytes */${f.data.length}` } }) });
+  manager.add([{ url: 'https://filekeeper.net/complete/test', filename: 'complete.bin', size: f.data.length }]);
+  const task = manager.tasks[0]; await manager.allocate(task); await fs.writeFile(task.target + '.part', f.data);
+  manager.start([task.id]); await settle(manager, () => ['completed','failed'].includes(task.state));
+  assert.equal(task.state, 'completed'); assert.deepEqual(await fs.readFile(task.target), f.data);
+  await manager.shutdown();
+});

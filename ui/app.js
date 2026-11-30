@@ -1,0 +1,65 @@
+const $ = id => document.getElementById(id);
+let state = { tasks: [] }, selected = new Set(), noticeTimer;
+const labels = { pending: '대기', queued: '대기열', resolving: '주소 추출 중', ready: '주소 준비됨', downloading: '다운로드 중', completed: '완료', paused: '일시정지', failed: '실패 · 재시도 가능', unsupported: '미지원 호스트' };
+function bytes(n) { if (!n) return '0 B'; const units = ['B','KiB','MiB','GiB','TiB']; const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4); return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`; }
+function notice(message) { $('notice').textContent = message; $('notice').classList.add('show'); clearTimeout(noticeTimer); noticeTimer = setTimeout(() => $('notice').classList.remove('show'), 7000); }
+async function call(method, ...args) { const result = await window.downloader.call(method, ...args); if (!result.ok) throw new Error(result.error); return result.value; }
+function action(id, fn) { $(id).addEventListener('click', () => Promise.resolve().then(fn).catch(e => notice(e.message))); }
+function cell(row, text, className) { const td = document.createElement('td'); if (className) td.className = className; td.textContent = text; row.append(td); return td; }
+function selectionInfo() {
+  const eligible = state.tasks.filter(t => !['completed','unsupported'].includes(t.state));
+  $('selected-count').textContent = `${eligible.filter(t => selected.has(t.id)).length}개 선택`;
+  $('select-all').checked = eligible.length > 0 && eligible.every(t => selected.has(t.id));
+  $('select-all').indeterminate = eligible.some(t => selected.has(t.id)) && !$('select-all').checked;
+}
+function render(next) {
+  state = next;
+  const ids = new Set(state.tasks.map(t => t.id)); selected = new Set([...selected].filter(id => ids.has(id)));
+  $('total').replaceChildren(document.createTextNode(`${state.tasks.length} `), Object.assign(document.createElement('small'), { textContent: '개' }));
+  $('nav-count').textContent = state.tasks.length;
+  $('running').textContent = `${state.tasks.filter(t => t.state === 'downloading').length} 개`;
+  $('done').textContent = `${state.tasks.filter(t => t.state === 'completed').length} 개`;
+  $('speed').textContent = `${bytes(state.tasks.reduce((sum,t) => sum + (t.speed || 0), 0))}/s`;
+  $('directory-value').textContent = state.directory;
+  $('directory').title = state.directory;
+  if (document.activeElement !== $('concurrency')) $('concurrency').value = state.concurrency;
+  $('empty').hidden = state.tasks.length > 0;
+  $('queue-status').textContent = state.active ? `${state.active}개 작업 실행 중 · 동시 ${state.concurrency}개` : `${state.tasks.length}개 파일 · 준비됨`;
+  const fragment = document.createDocumentFragment();
+  for (const t of state.tasks) {
+    const row = document.createElement('tr');
+    const checkCell = cell(row, '', 'check'); const check = document.createElement('input'); check.type = 'checkbox'; check.checked = selected.has(t.id); check.disabled = ['completed','unsupported'].includes(t.state); check.setAttribute('aria-label', `${t.filename} 선택`);
+    check.addEventListener('change', () => { if (check.checked) selected.add(t.id); else selected.delete(t.id); selectionInfo(); }); checkCell.append(check);
+    const name = cell(row, ''); const icon = document.createElement('span'); icon.className = 'file-icon'; icon.textContent = '↧'; name.append(icon);
+    const filename = document.createElement('div'); filename.className = 'filename'; filename.textContent = t.filename; filename.title = t.filename; name.append(filename);
+    const host = document.createElement('div'); host.className = 'host'; host.textContent = new URL(t.url).hostname; name.append(host);
+    if (t.error) { const error = document.createElement('div'); error.className = 'error'; error.textContent = t.error; error.title = t.error; name.append(error); }
+    cell(row, bytes(t.total || t.size));
+    const progress = cell(row, ''); const pct = t.state === 'completed' ? 100 : Math.min(100, Math.floor((t.bytes || 0) / (t.total || t.size || Infinity) * 100));
+    const text = document.createElement('div'); text.className = 'progress-text';
+    const percent = document.createElement('span'); percent.textContent = `${pct}%`; const speed = document.createElement('span'); speed.textContent = t.speed ? `${bytes(t.speed)}/s` : bytes(t.bytes || 0); text.append(percent, speed); progress.append(text);
+    const bar = document.createElement('div'); bar.className = 'bar'; const fill = document.createElement('span'); fill.style.width = `${pct}%`; bar.append(fill); progress.append(bar);
+    const status = cell(row, ''); const badge = document.createElement('span'); badge.className = `badge ${t.state}`; badge.textContent = labels[t.state] || t.state; status.append(badge);
+    const link = cell(row, ''); const open = document.createElement('button'); open.className = 'original'; open.textContent = '↗'; open.title = '브라우저에서 원본 페이지 열기'; open.addEventListener('click', () => call('open-original', t.id).catch(e => notice(e.message))); link.append(open);
+    fragment.append(row);
+  }
+  $('files').replaceChildren(fragment); selectionInfo();
+}
+async function importDlc() {
+  $('import').disabled = true; $('empty-import').disabled = true; $('import').textContent = 'DLC 복호화 중…';
+  try { const result = await call('import-dlc'); if (!result.canceled) { const next = await call('state'); for (const t of next.tasks) if (t.state === 'pending') selected.add(t.id); render(next); notice(`${result.added}개 파일을 가져왔습니다.`); } }
+  finally { $('import').disabled = false; $('empty-import').disabled = false; $('import').textContent = '＋ DLC 가져오기'; }
+}
+function chosen() { const ids = [...selected].filter(id => state.tasks.some(t => t.id === id && !['completed','unsupported'].includes(t.state))); if (!ids.length) throw new Error('처리할 파일을 선택해 주세요.'); return ids; }
+action('import', importDlc); action('empty-import', importDlc);
+action('directory', () => call('choose-directory'));
+action('start', () => call('start', chosen(), 'download'));
+action('extract', () => call('start', chosen(), 'extract'));
+action('pause', () => call('pause'));
+action('export', () => call('export-links'));
+action('clear', () => call('clear-completed'));
+action('open-folder', () => call('open-directory'));
+$('concurrency').addEventListener('change', async () => { try { await call('concurrency', Number($('concurrency').value)); } catch (e) { notice(e.message); $('concurrency').value = state.concurrency; } });
+$('select-all').addEventListener('change', () => { for (const t of state.tasks) if (!['completed','unsupported'].includes(t.state)) { if ($('select-all').checked) selected.add(t.id); else selected.delete(t.id); } render(state); });
+window.downloader.onState(render); window.downloader.onError(notice);
+window.appReady = call('state').then(next => { for (const t of next.tasks) if (!['completed','unsupported'].includes(t.state)) selected.add(t.id); render(next); if (next.warning) notice(next.warning); }).catch(e => { notice(e.message); throw e; });
