@@ -5,11 +5,113 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { once } = require('node:events');
-const { decryptDlc, parseDlcXml, resolveFilekeeper, filekeeperUrlToFile } = require('../lib/links.cjs');
+const { once, EventEmitter } = require('node:events');
+const { decryptDlc, parseDlcXml, resolveFilekeeper, filekeeperUrlToFile, sharedUrlToFile, supports, fileIdentity } = require('../lib/links.cjs');
+const { createDatanodesResolver, isDatanodesServer } = require('../lib/datanodes.cjs');
 const { DownloadManager, safeName } = require('../lib/downloads.cjs');
 const { describeError } = require('../lib/errors.cjs');
 const b64 = s => Buffer.from(s).toString('base64');
+
+function datanodesBrowser() {
+  const windows = [], sessions = [];
+  class Browser extends EventEmitter {
+    constructor(options) { super(); this.options = options; this.webContents = new EventEmitter(); this.webContents.setWindowOpenHandler = fn => { this.popup = fn; }; windows.push(this); }
+    loadURL(url) { this.url = url; return Promise.resolve(); }
+    isDestroyed() { return !!this.destroyed; }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+  }
+  const session = { fromPartition: partition => {
+    const s = new EventEmitter(); s.partition = partition;
+    s.setPermissionRequestHandler = fn => { s.permission = fn; }; s.setPermissionCheckHandler = fn => { s.checkPermission = fn; };
+    s.fetch = async (url, options) => { s.request = { url, options }; return new Response('ok'); };
+    sessions.push(s); return s;
+  } };
+  const resolve = createDatanodesResolver({ BrowserWindow: Browser, session });
+  const capture = (index, url = 'https://s1.datanodes.to/d/token/test.bin') => {
+    let prevented = false;
+    sessions[index].emit('will-download', { preventDefault() { prevented = true; } }, { getURL: () => url, getFilename: () => 'named.bin' }, windows[index].webContents);
+    assert.ok(prevented);
+  };
+  return { windows, sessions, resolve, capture };
+}
+
+test('Datanodes shared URLs and DLC deduplicate within the host while Filekeeper stays distinct', () => {
+  const short = sharedUrlToFile('datanodes.to/abc123def456');
+  assert.equal(short.url, 'https://datanodes.to/abc123def456'); assert.ok(short.inferFilename); assert.ok(supports(short.url));
+  assert.equal(fileIdentity(short.url), fileIdentity('http://www.datanodes.to/abc123def456/named.bin'));
+  assert.notEqual(fileIdentity(short.url), fileIdentity('https://filekeeper.net/abc123def456'));
+  assert.equal(sharedUrlToFile('https://datanodes.to/abc123def456/a%20b.zip').filename, 'a b.zip');
+  for (const url of ['https://datanodes.to/download', 'https://datanodes.to/abc123def456/folder', 'https://datanodes.to.evil.example/abc123def456', 'https://user@datanodes.to/abc123def456']) assert.throws(() => sharedUrlToFile(url));
+  assert.ok(isDatanodesServer('https://s1.datanodes.to/d/file'));
+  for (const url of ['http://s1.datanodes.to/d/file', 'https://datanodes.to.evil.example/d/file', 'https://evildatanodes.to/d/file', 'https://user@s1.datanodes.to/file']) assert.ok(!isDatanodesServer(url));
+});
+
+test('Datanodes captures a user-triggered file in an isolated window and reuses session fetch', async () => {
+  const f = datanodesBrowser(), pending = f.resolve('https://datanodes.to/abc123def456');
+  await new Promise(resolve => setImmediate(resolve));
+  const b = f.windows[0]; assert.equal(b.options.webPreferences.nodeIntegration, false); assert.equal(b.options.webPreferences.sandbox, true);
+  assert.equal(b.options.webPreferences.preload, undefined); assert.equal(b.popup().action, 'deny'); assert.equal(f.sessions[0].checkPermission(), false);
+  let denied = false; b.webContents.emit('will-navigate', { preventDefault() { denied = true; } }, 'https://ads.example/'); assert.ok(denied);
+  f.capture(0); const result = await pending;
+  assert.equal(result.filename, 'named.bin'); assert.ok(b.destroyed); assert.equal(f.sessions[0].listenerCount('will-download'), 0);
+  await result.fetchImpl(result.url, { headers: { Range: 'bytes=2-' } });
+  assert.equal(f.sessions[0].request.options.headers.Range, 'bytes=2-'); assert.equal(f.sessions[0].request.options.headers.Referer, 'https://datanodes.to/download');
+  await result.dispose();
+  const reused = f.resolve('https://datanodes.to/abc123def457'); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.sessions.length, 1);
+  f.sessions[0].emit('will-download', { preventDefault() {} }, { getURL: () => 'https://s1.datanodes.to/d/next', getFilename: () => 'next.bin' }, f.windows[1].webContents);
+  await (await reused).dispose();
+});
+
+test('Existing unsupported Datanodes DLC entries become selectable after reload', async t => {
+  const f = await fixture(t), stateFile = path.join(f.dir, 'queue.json');
+  await fs.writeFile(stateFile, JSON.stringify({ tasks: [{ id: 'old', url: 'https://datanodes.to/abc123def456', filename: 'old.bin', state: 'unsupported' }] }));
+  const manager = new DownloadManager({ directory: f.dir, stateFile });
+  try { await manager.load(); assert.equal(manager.tasks[0].state, 'pending'); }
+  finally { await manager.shutdown(); }
+});
+
+test('Datanodes authentication windows serialize and queued cancellation does not block later work', async () => {
+  const f = datanodesBrowser(), controller = new AbortController();
+  const first = f.resolve('https://datanodes.to/abc123def456');
+  const second = f.resolve('https://datanodes.to/abc123def457', { signal: controller.signal });
+  const rejected = assert.rejects(second, /abort/i);
+  const third = f.resolve('https://datanodes.to/abc123def458');
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(f.windows.length, 1);
+  controller.abort(); await rejected; f.capture(0); await first;
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(f.windows.length, 2);
+  f.capture(1); await third;
+});
+
+test('Datanodes active cancellation, close and unrelated server downloads fail cleanly', async () => {
+  for (const mode of ['abort', 'close', 'foreign']) {
+    const f = datanodesBrowser(), controller = new AbortController();
+    const pending = f.resolve('https://datanodes.to/abc123def456', { signal: controller.signal });
+    const rejected = assert.rejects(pending);
+    await new Promise(resolve => setImmediate(resolve));
+    if (mode === 'abort') controller.abort();
+    else if (mode === 'close') f.windows[0].destroy();
+    else f.capture(0, 'https://ads.example/file.exe');
+    await rejected; assert.ok(f.windows[0].destroyed); assert.equal(f.sessions[0].listenerCount('will-download'), 0);
+  }
+});
+
+test('Datanodes resolver metadata feeds normal queue download and fresh-session resume without persisting functions', async t => {
+  const f = await fixture(t), stateFile = path.join(f.dir, 'queue.json'); let resolved = 0;
+  const manager = new DownloadManager({ directory: f.dir, stateFile, fetchImpl: async () => { throw Error('Wrong fetch'); }, resolver: async () => ({ url: 'https://s1.datanodes.to/d/fresh' + ++resolved, filename: 'real.bin', fetchImpl: async (_url, options) => {
+    if (resolved === 1) return new Response('ab', { headers: { 'Content-Length': '4' } });
+    assert.equal(options.headers.Range, 'bytes=2-');
+    return new Response('cd', { status: 206, headers: { 'Content-Length': '2', 'Content-Range': 'bytes 2-3/4' } });
+  } }) });
+  try {
+    manager.add([sharedUrlToFile('https://datanodes.to/abc123def456')]); const task = manager.tasks[0];
+    manager.start([task.id]); await settle(manager, () => manager.active.size === 0);
+    assert.equal(task.state, 'failed'); assert.equal(task.filename, 'real.bin'); assert.equal(task.bytes, 2);
+    await manager.resume([task.id]); await settle(manager, () => manager.active.size === 0);
+    assert.equal(task.state, 'completed'); assert.equal(resolved, 2); assert.equal(await fs.readFile(task.target, 'utf8'), 'abcd');
+    await manager.save(); assert.ok(!JSON.stringify(manager.snapshot()).includes('fetchImpl')); assert.ok(!String(await fs.readFile(stateFile)).includes('Cookie'));
+  } finally { await manager.shutdown(); }
+});
 
 test('Folder changes persist and resume copied partials in the chosen directory after reload', async t => {
   const f = await fixture(t), a = path.join(f.dir, 'a'), b = path.join(f.dir, 'b'), stateFile = path.join(f.dir, 'queue.json');

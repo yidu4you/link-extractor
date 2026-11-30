@@ -62,6 +62,9 @@ function render(next) {
     const status = cell(row, ''); const badge = document.createElement(t.error ? 'button' : 'span'); badge.className = `badge ${t.state}`; badge.textContent = t.state === 'queued' ? (t.mode === 'download' ? '다운로드 대기' : '주소 추출 대기') : labels[t.state] || t.state; badge.title = t.error || t.stage || '';
     if (t.error) badge.addEventListener('click', () => call('show-error', t.id).catch(e => notice(e.message)));
     status.append(badge);
+    if (t.state === 'resolving' && new URL(t.url).hostname.endsWith('datanodes.to')) {
+      const hint = document.createElement('div'); hint.className = 'resume-info'; hint.textContent = t.stage || 'Datanodes 인증 창 대기'; status.append(hint);
+    }
     const link = cell(row, ''); const open = document.createElement('button'); open.className = 'original'; open.textContent = '↗'; open.title = '브라우저에서 원본 페이지 열기'; open.addEventListener('click', () => call('open-original', t.id).catch(e => notice(e.message))); link.append(open);
     fragment.append(row);
   }
