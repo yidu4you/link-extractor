@@ -4,7 +4,7 @@ Windows용 DLC 복호화·직접 다운로드 주소 추출·동시 다운로드
 
 ## 사용 방법
 
-1. `DLC-Downloader-0.1.0-x64.exe`를 실행합니다. 설치가 필요 없는 휴대용 앱입니다.
+1. [Releases](https://github.com/yidu4you/link-extractor/releases)에서 `DLC-Downloader-0.0.1-x64.exe`를 내려받아 실행합니다. 설치가 필요 없는 휴대용 앱입니다.
 2. **DLC 가져오기**에서 `.dlc` 파일을 선택합니다. 여러 파일도 가져올 수 있습니다.
 3. 저장 폴더와 동시 다운로드 수(1~6)를 지정합니다.
 4. 파일을 선택하고 **다운로드**를 누릅니다. 직접 주소만 필요하면 **주소 추출** 후 **내보내기**를 사용합니다.
@@ -40,6 +40,26 @@ npm run build
 ```
 
 실행 파일은 `dist/`에 생성됩니다. 코드 서명을 적용하지 않은 개인용 빌드입니다.
+
+## GitHub 자동 빌드 / 릴리즈
+
+- `main` 커밋과 Pull Request: 테스트 및 Windows EXE 빌드 → Actions 실행 결과의 `DLC-Downloader-Windows-x64` 아티팩트에 보관합니다.
+- `v`로 시작하는 태그 푸시: 테스트와 빌드가 모두 통과하면 GitHub Release에 EXE와 `SHA256SUMS.txt`를 첨부합니다.
+- 수동 실행: Actions → **Windows build and release** → **Run workflow**에서 `publish_release`를 선택하면 릴리즈까지 발행합니다. 선택하지 않으면 빌드만 수행합니다.
+- 태그와 `package.json` 버전이 일치해야 합니다. 수동 실행의 `release_tag`는 비우면 `v` + 현재 버전이 됩니다. 기존 릴리즈는 덮어쓰지 않습니다.
+
+예시:
+
+```powershell
+npm version 0.0.2 --no-git-tag-version
+git add package.json package-lock.json
+git commit -m "Release 0.0.2"
+git push origin main
+git tag v0.0.2
+git push origin v0.0.2
+```
+
+일반 커밋 메시지에 별도 옵션을 붙일 필요는 없습니다. 릴리즈가 필요할 때 태그를 푸시하거나 수동 실행 옵션을 사용하세요. 다운로드한 EXE는 Node.js 설치 없이 실행할 수 있습니다.
 
 ## 구조
 

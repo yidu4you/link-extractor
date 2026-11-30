@@ -1,23 +1,102 @@
-name: Windows build
-on: [push, pull_request, workflow_dispatch]
+name: Windows build and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '빌드 후 GitHub Release에 EXE 발행'
+        type: boolean
+        default: false
+      release_tag:
+        description: '릴리즈 태그 (비우면 package.json 버전 사용)'
+        type: string
+        required: false
 permissions:
   contents: read
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 25
+    outputs:
+      release_tag: ${{ steps.version.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        env:
+          RELEASE_REQUESTED: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:RELEASE_REQUESTED -eq 'true') {
+            $tag = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { "v$version" }
+            if ($tag -cne "v$version") { throw "태그 $tag 와 package.json 버전 $version 이 일치하지 않습니다." }
+            "release_tag=$tag" >> $env:GITHUB_OUTPUT
+          }
       - run: npm ci
       - run: npm test
       - run: npm run smoke
       - run: npm run build
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          ELECTRON_BUILDER_COMPRESSION_LEVEL: '3'
+      - name: SHA-256 checksum
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/*.exe | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Encoding utf8 dist/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: DLC-Downloader-Windows-x64
-          path: dist/*.exe
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+  release:
+    needs: windows
+    if: needs.windows.outputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.windows.outputs.release_tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: DLC-Downloader-Windows-x64
+          path: artifacts
+      - name: Publish tested Windows executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.windows.outputs.release_tag }}
+          RELEASE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo '이미 존재하는 릴리즈는 덮어쓰지 않습니다.' >&2
+            exit 1
+          fi
+          existing_sha=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha 2>/dev/null || true)
+          if [[ -n "$existing_sha" && "$existing_sha" != "$RELEASE_SHA" ]]; then
+            echo '동일한 태그가 다른 커밋을 가리킵니다.' >&2
+            exit 1
+          fi
+          extra=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then extra+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" artifacts/*.exe artifacts/SHA256SUMS.txt \
+            --target "$RELEASE_SHA" --title "DLC Downloader $RELEASE_TAG" \
+            --generate-notes --draft "${extra[@]}"
+          gh release edit "$RELEASE_TAG" --draft=false
