@@ -79,7 +79,7 @@ app.whenReady().then(async () => {
   handle('export-diagnostics', async () => {
     const result = await dialog.showSaveDialog(win, { title: '진단 정보 저장', defaultPath: 'DLC-diagnostics.json', filters: [{ name: '진단 JSON', extensions: ['json'] }] });
     if (result.canceled) return;
-    const report = { version: app.getVersion(), platform: process.platform, arch: process.arch, runtime: { electron: process.versions.electron, node: process.versions.node }, generatedAt: new Date().toISOString(), concurrency: manager.concurrency, tasks: manager.tasks.map(({ filename, url, size, state, stage, error, failedAt, bytes, total }) => ({ filename, host: webUrl(url).hostname, size, state, stage, error, failedAt, bytes, total })) };
+    const report = { version: app.getVersion(), platform: process.platform, arch: process.arch, runtime: { electron: process.versions.electron, node: process.versions.node }, generatedAt: new Date().toISOString(), concurrency: manager.concurrency, active: manager.active.size, tasks: manager.tasks.map(({ filename, url, size, state, mode, stage, error, failedAt, bytes, total }) => ({ filename, host: webUrl(url).hostname, size, state, mode, stage, error, failedAt, bytes, total })) };
     await fs.writeFile(result.filePath, JSON.stringify(report, null, 2), 'utf8');
   });
   handle('open-original', async id => {

@@ -191,3 +191,69 @@ test('Reset stops active and queued work, persists an empty history, and preserv
   assert.equal(restored.add([{ url: downloading.url, filename: downloading.filename, size: downloading.size }]), 1);
   await manager.shutdown(); await restored.shutdown();
 });
+for (const firstMode of ['extract', 'download']) {
+  const secondMode = firstMode === 'extract' ? 'download' : 'extract';
+  test(`All 15 selected files download across six slots when ${firstMode} then ${secondMode} requests overlap`, async t => {
+    const f = await fixture(t); let release; let resolving = 0;
+    const gate = new Promise(resolve => { release = resolve; });
+    const manager = new DownloadManager({ directory: f.dir, resolver: async () => { resolving++; await gate; return f.base + '/file'; } });
+    try {
+      manager.add(Array.from({ length: 15 }, (_, i) => ({ url: `https://filekeeper.net/batch${i}/test.bin`, filename: `batch${i}.bin`, size: f.data.length })));
+      const ids = manager.tasks.map(t => t.id);
+      manager.start(ids, firstMode);
+      await settle(manager, () => resolving === 6);
+      manager.start(ids, secondMode);
+      release();
+      await settle(manager, () => manager.active.size === 0);
+      assert.deepEqual(manager.tasks.map(t => t.state), Array(15).fill('completed'));
+      assert.equal(f.ranges.length, 15); assert.ok(f.peak() <= 6);
+    } finally { release(); await manager.shutdown(); }
+  });
+}
+test('Download requested at extraction completion is not lost before the slot is released', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file' });
+  manager.add([{ url: 'https://filekeeper.net/ready-race/test', filename: 'race.bin', size: f.data.length }]);
+  let requested = false;
+  manager.on('change', () => {
+    if (!requested && manager.tasks[0]?.state === 'ready') {
+      requested = true;
+      manager.start([manager.tasks[0].id], 'download');
+    }
+  });
+  try {
+    manager.start(manager.tasks.map(t => t.id), 'extract');
+    await settle(manager, () => manager.active.size === 0);
+    assert.equal(manager.tasks[0].state, 'completed');
+    assert.equal(manager.restartDownloads.size, 0);
+  } finally { await manager.shutdown(); }
+});
+test('Immediate resume after pause is queued until the previous request has stopped', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file' });
+  manager.add([{ url: 'https://filekeeper.net/pause-race/test', filename: 'resume.bin', size: f.data.length }]);
+  const task = manager.tasks[0];
+  try {
+    manager.start([task.id]); await settle(manager, () => task.bytes > 16384);
+    manager.pause([task.id]); manager.start([task.id]);
+    await settle(manager, () => manager.active.size === 0);
+    assert.equal(task.state, 'completed');
+    assert.deepEqual(await fs.readFile(task.target), f.data);
+  } finally { await manager.shutdown(); }
+});
+test('A failed file releases its slot and the rest of a 21-file queue completes automatically', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async url => {
+    if (url.includes('/broken/')) throw new Error('Test file unavailable');
+    return f.base + '/file';
+  } });
+  try {
+    manager.add(Array.from({ length: 21 }, (_, i) => ({ url: `https://filekeeper.net/${i === 0 ? 'broken' : i}/test`, filename: `queue${i}.bin`, size: f.data.length })));
+    manager.start(manager.tasks.map(t => t.id));
+    await settle(manager, () => manager.active.size === 0);
+    assert.equal(manager.tasks[0].state, 'failed');
+    assert.equal(manager.tasks.filter(t => t.state === 'completed').length, 20);
+    assert.equal(manager.tasks.filter(t => t.state === 'queued').length, 0);
+    assert.ok(f.peak() <= 6);
+  } finally { await manager.shutdown(); }
+});

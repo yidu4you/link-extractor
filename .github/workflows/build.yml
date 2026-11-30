@@ -47,6 +47,7 @@ jobs:
           }
       - run: npm ci
       - run: npm test
+      - run: npm run test:runtime
       - run: npm run smoke
       - run: npm run build
         env:

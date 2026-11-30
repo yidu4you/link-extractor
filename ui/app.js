@@ -30,7 +30,13 @@ function render(next) {
   $('directory').title = state.directory;
   if (document.activeElement !== $('concurrency')) $('concurrency').value = state.concurrency;
   $('empty').hidden = state.tasks.length > 0;
-  $('queue-status').textContent = state.resetting ? '목록 초기화 중…' : state.active ? `${state.active}개 작업 실행 중 · 동시 ${state.concurrency}개` : `${state.tasks.length}개 파일 · 준비됨`;
+  const waitingDownloads = state.tasks.filter(t => t.state === 'queued' && t.mode === 'download').length;
+  const waitingExtracts = state.tasks.filter(t => t.state === 'queued' && t.mode === 'extract').length;
+  const available = state.tasks.filter(t => ['pending','ready','paused'].includes(t.state)).length;
+  $('queue-status').textContent = state.resetting ? '목록 초기화 중…'
+    : state.active || waitingDownloads || waitingExtracts ? `${state.active}개 실행 중 · 다운로드 대기 ${waitingDownloads}개 · 주소 추출 대기 ${waitingExtracts}개`
+    : available ? `${available}개 대기 · 선택 후 다운로드 버튼을 눌러 시작하세요`
+    : `${state.tasks.length}개 파일 · 실행 중인 작업 없음`;
   const fragment = document.createDocumentFragment();
   for (const t of state.tasks) {
     const row = document.createElement('tr');
@@ -45,7 +51,7 @@ function render(next) {
     const text = document.createElement('div'); text.className = 'progress-text';
     const percent = document.createElement('span'); percent.textContent = `${pct}%`; const speed = document.createElement('span'); speed.textContent = t.speed ? `${bytes(t.speed)}/s` : bytes(t.bytes || 0); text.append(percent, speed); progress.append(text);
     const bar = document.createElement('div'); bar.className = 'bar'; const fill = document.createElement('span'); fill.style.width = `${pct}%`; bar.append(fill); progress.append(bar);
-    const status = cell(row, ''); const badge = document.createElement(t.error ? 'button' : 'span'); badge.className = `badge ${t.state}`; badge.textContent = labels[t.state] || t.state; badge.title = t.error || t.stage || '';
+    const status = cell(row, ''); const badge = document.createElement(t.error ? 'button' : 'span'); badge.className = `badge ${t.state}`; badge.textContent = t.state === 'queued' ? (t.mode === 'download' ? '다운로드 대기' : '주소 추출 대기') : labels[t.state] || t.state; badge.title = t.error || t.stage || '';
     if (t.error) badge.addEventListener('click', () => call('show-error', t.id).catch(e => notice(e.message)));
     status.append(badge);
     const link = cell(row, ''); const open = document.createElement('button'); open.className = 'original'; open.textContent = '↗'; open.title = '브라우저에서 원본 페이지 열기'; open.addEventListener('click', () => call('open-original', t.id).catch(e => notice(e.message))); link.append(open);

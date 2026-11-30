@@ -13,6 +13,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test test/core.test.cjs",
+    "test:runtime": "node scripts/test-runtime.cjs",
     "smoke": "electron . --smoke-test",
     "prebuild": "node -e \"require('electron')\"",
     "build": "electron-builder --win portable --x64"
