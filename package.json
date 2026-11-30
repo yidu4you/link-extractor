@@ -21,8 +21,8 @@
     "appId": "local.tools.dlcdownloader",
     "electronDist": "node_modules/electron/dist",
     "directories": { "output": "dist" },
-    "files": ["main.cjs", "preload.cjs", "lib/**", "ui/**", "package.json"],
-    "win": { "target": "portable", "signAndEditExecutable": false },
+    "files": ["main.cjs", "preload.cjs", "lib/**", "ui/**", "assets/**", "package.json"],
+    "win": { "target": "portable", "icon": "assets/icon.ico", "signExecutable": false },
     "artifactName": "DLC-Downloader-${version}-${arch}.${ext}"
   }
 }

@@ -22,7 +22,7 @@ function handle(name, fn) {
 app.whenReady().then(async () => {
   manager = new DownloadManager({ directory: path.join(app.getPath('downloads'), 'DLC Downloader'), stateFile: path.join(app.getPath('userData'), 'queue.json') });
   await manager.load();
-  win = new BrowserWindow({ width: 1260, height: 840, minWidth: 960, minHeight: 650, title: 'DLC Downloader', backgroundColor: '#f4f6fa', show: !smoke, webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+  win = new BrowserWindow({ width: 1260, height: 840, minWidth: 960, minHeight: 650, title: 'DLC Downloader', icon: path.join(__dirname, 'assets', 'icon.png'), backgroundColor: '#f4f6fa', show: !smoke, webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   win.removeMenu();
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', e => e.preventDefault());
