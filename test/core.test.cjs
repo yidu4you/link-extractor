@@ -236,7 +236,7 @@ async function settle(manager, predicate, timeout = 7000) {
 }
 async function fixture(t, { size = 262144, delay = 6, dropFirst = false } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dlc-app-test-'));
-  const data = crypto.randomBytes(size); let active = 0, peak = 0, dropped = false; const ranges = [];
+  const data = crypto.randomBytes(size); let active = 0, peak = 0, dropped = false, interrupted; const ranges = [];
   const server = http.createServer((req, res) => {
     active++; peak = Math.max(peak, active);
     let counted = true;
@@ -246,7 +246,7 @@ async function fixture(t, { size = 262144, delay = 6, dropFirst = false } = {}) 
     if (req.url === '/html') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('not a file'); return; }
     res.writeHead(start ? 206 : 200, { 'Content-Type': 'application/octet-stream', 'Content-Length': data.length - start, ...(start ? { 'Content-Range': `bytes ${start}-${data.length - 1}/${data.length}` } : {}), ETag: '"fixture-v1"' });
     if (dropFirst && !dropped && start === 0) {
-      dropped = true; res.write(data.subarray(0, 32768)); setTimeout(() => res.destroy(), 20); return;
+      dropped = true; interrupted = res; res.write(data.subarray(0, 32768)); return;
     }
     let offset = start;
     const send = () => {
@@ -260,7 +260,7 @@ async function fixture(t, { size = 262144, delay = 6, dropFirst = false } = {}) 
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); });
-  return { dir, data, base: `http://127.0.0.1:${server.address().port}`, ranges, peak: () => peak };
+  return { dir, data, base: `http://127.0.0.1:${server.address().port}`, ranges, peak: () => peak, disconnect: () => interrupted?.destroy() };
 }
 test('Queue enforces concurrency, pauses, resumes after reload, and preserves existing files', async t => {
   const f = await fixture(t); const stateFile = path.join(f.dir, 'queue.json');
@@ -493,7 +493,10 @@ test('A dropped connection resumes only missing bytes after obtaining a fresh di
   manager.add([{ url: 'https://filekeeper.net/resume-drop/test', filename: 'dropped.bin', size: f.data.length }]);
   const task = manager.tasks[0];
   try {
-    manager.start([task.id]); await settle(manager, () => manager.active.size === 0);
+    manager.start([task.id]);
+    // Disconnect after the client has consumed the prefix, independent of CI scheduling.
+    await settle(manager, () => task.bytes === 32768); f.disconnect();
+    await settle(manager, () => manager.active.size === 0);
     assert.equal(task.state, 'failed'); assert.equal(task.resumeAvailable, true);
     const saved = (await fs.stat(task.target + '.part')).size; assert.equal(saved, 32768);
     await manager.resume([task.id]); await settle(manager, () => manager.active.size === 0);
