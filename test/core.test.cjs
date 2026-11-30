@@ -8,6 +8,7 @@ const os = require('node:os');
 const { once } = require('node:events');
 const { decryptDlc, parseDlcXml, resolveFilekeeper } = require('../lib/links.cjs');
 const { DownloadManager, safeName } = require('../lib/downloads.cjs');
+const { describeError } = require('../lib/errors.cjs');
 const b64 = s => Buffer.from(s).toString('base64');
 const xml = `<dlc><content><package name="${b64('Test')}"><file><url>${b64('https://filekeeper.net/abc/test.bin')}</url><filename>${b64('test.bin')}</filename><size>${b64('262144')}</size></file></package></content></dlc>`;
 function encrypt(input, key, iv) { const c = crypto.createCipheriv('aes-128-cbc', key, iv); c.setAutoPadding(false); return Buffer.concat([c.update(input), c.final()]); }
@@ -110,4 +111,38 @@ test('A completed partial file is finalized after a validated 416 response', asy
   manager.start([task.id]); await settle(manager, () => ['completed','failed'].includes(task.state));
   assert.equal(task.state, 'completed'); assert.deepEqual(await fs.readFile(task.target), f.data);
   await manager.shutdown();
+});
+test('Nested network error codes survive the user-facing error message', () => {
+  const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+  assert.match(describeError(new TypeError('fetch failed', { cause })), /ECONNRESET/);
+  assert.match(describeError(new TypeError('fetch failed', { cause })), /서버 연결이 중단/);
+  const aggregate = new AggregateError([Object.assign(new Error('connection timeout'), { code: 'ETIMEDOUT' })], '');
+  assert.match(describeError(new TypeError('fetch failed', { cause: aggregate })), /ETIMEDOUT/);
+});
+test('Failed task records the precise resolver stage and network cause', async () => {
+  const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+  const manager = new DownloadManager({ directory: '.', resolver: async (_url, { onStage }) => { onStage('직접 다운로드 주소 발급'); throw new TypeError('fetch failed', { cause }); } });
+  manager.add([{ url: 'https://filekeeper.net/failed/test', filename: 'test.bin', size: 1 }]);
+  manager.start(manager.tasks.map(t => t.id), 'extract');
+  await settle(manager, () => manager.tasks[0].state === 'failed');
+  assert.equal(manager.tasks[0].stage, '직접 다운로드 주소 발급');
+  assert.match(manager.tasks[0].error, /ECONNRESET/);
+  assert.ok(manager.tasks[0].failedAt);
+  await manager.shutdown();
+});
+test('Unusable destination fails before making a network request', async t => {
+  const f = await fixture(t); const destination = path.join(f.dir, 'not-a-folder');
+  await fs.writeFile(destination, 'existing file'); let requested = false;
+  const manager = new DownloadManager({ directory: destination, resolver: async () => { requested = true; return f.base + '/file'; } });
+  manager.add([{ url: 'https://filekeeper.net/path/test', filename: 'test.bin', size: f.data.length }]);
+  manager.start(manager.tasks.map(t => t.id));
+  await settle(manager, () => manager.tasks[0].state === 'failed');
+  assert.equal(requested, false); assert.equal(manager.tasks[0].stage, '저장 폴더 쓰기 확인');
+  assert.match(manager.tasks[0].error, /EEXIST|ENOTDIR/);
+  assert.equal(await fs.readFile(destination, 'utf8'), 'existing file');
+  await manager.shutdown();
+});
+test('Permission and disk space errors are distinguished from network errors', () => {
+  assert.match(describeError(Object.assign(new Error('open denied'), { code: 'EACCES' })), /접근할 권한/);
+  assert.match(describeError(Object.assign(new Error('disk full'), { code: 'ENOSPC' })), /공간 또는 할당량/);
 });

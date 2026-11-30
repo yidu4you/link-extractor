@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { decryptDlc, webUrl } = require('./lib/links.cjs');
@@ -56,6 +56,19 @@ app.whenReady().then(async () => {
   });
   handle('pause', () => manager.pause(manager.tasks.map(t => t.id)));
   handle('clear-completed', () => manager.clearCompleted());
+  handle('show-error', async id => {
+    const task = manager.tasks.find(t => t.id === id);
+    if (!task?.error) return;
+    const detail = `앱 버전: ${app.getVersion()}\n파일: ${task.filename}\n호스트: ${webUrl(task.url).hostname}\n실패 단계: ${task.stage || '알 수 없음'}\n오류: ${task.error}\n기록 시각: ${task.failedAt || ''}`;
+    const result = await dialog.showMessageBox(win, { type: 'error', title: '다운로드 실패 원인', message: task.stage || '다운로드 실패', detail, buttons: ['닫기', '오류 복사'], defaultId: 0, cancelId: 0 });
+    if (result.response === 1) clipboard.writeText(detail);
+  });
+  handle('export-diagnostics', async () => {
+    const result = await dialog.showSaveDialog(win, { title: '진단 정보 저장', defaultPath: 'DLC-diagnostics.json', filters: [{ name: '진단 JSON', extensions: ['json'] }] });
+    if (result.canceled) return;
+    const report = { version: app.getVersion(), platform: process.platform, arch: process.arch, runtime: { electron: process.versions.electron, node: process.versions.node }, generatedAt: new Date().toISOString(), concurrency: manager.concurrency, tasks: manager.tasks.map(({ filename, url, size, state, stage, error, failedAt, bytes, total }) => ({ filename, host: webUrl(url).hostname, size, state, stage, error, failedAt, bytes, total })) };
+    await fs.writeFile(result.filePath, JSON.stringify(report, null, 2), 'utf8');
+  });
   handle('open-original', async id => {
     const task = manager.tasks.find(t => t.id === id);
     if (!task) return;

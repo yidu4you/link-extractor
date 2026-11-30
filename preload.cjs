@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('downloader', {
   call: (method, ...args) => {
-    if (!['state','import-dlc','choose-directory','concurrency','start','pause','clear-completed','open-original','open-directory','export-links'].includes(method)) throw new Error('Unknown method');
+    if (!['state','import-dlc','choose-directory','concurrency','start','pause','clear-completed','open-original','open-directory','export-links','show-error','export-diagnostics'].includes(method)) throw new Error('Unknown method');
     return ipcRenderer.invoke(method, ...args);
   },
   onState: callback => ipcRenderer.on('queue-state', (_event, state) => callback(state)),

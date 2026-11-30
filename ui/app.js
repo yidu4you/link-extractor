@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 let state = { tasks: [] }, selected = new Set(), noticeTimer;
-const labels = { pending: '대기', queued: '대기열', resolving: '주소 추출 중', ready: '주소 준비됨', downloading: '다운로드 중', completed: '완료', paused: '일시정지', failed: '실패 · 재시도 가능', unsupported: '미지원 호스트' };
+const labels = { pending: '대기', queued: '대기열', resolving: '주소 추출 중', ready: '주소 준비됨', downloading: '다운로드 중', completed: '완료', paused: '일시정지', failed: '실패 · 오류 보기', unsupported: '미지원 호스트' };
 function bytes(n) { if (!n) return '0 B'; const units = ['B','KiB','MiB','GiB','TiB']; const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4); return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`; }
 function notice(message) { $('notice').textContent = message; $('notice').classList.add('show'); clearTimeout(noticeTimer); noticeTimer = setTimeout(() => $('notice').classList.remove('show'), 7000); }
 async function call(method, ...args) { const result = await window.downloader.call(method, ...args); if (!result.ok) throw new Error(result.error); return result.value; }
@@ -33,13 +33,15 @@ function render(next) {
     const name = cell(row, ''); const icon = document.createElement('span'); icon.className = 'file-icon'; icon.textContent = '↧'; name.append(icon);
     const filename = document.createElement('div'); filename.className = 'filename'; filename.textContent = t.filename; filename.title = t.filename; name.append(filename);
     const host = document.createElement('div'); host.className = 'host'; host.textContent = new URL(t.url).hostname; name.append(host);
-    if (t.error) { const error = document.createElement('div'); error.className = 'error'; error.textContent = t.error; error.title = t.error; name.append(error); }
+    if (t.error) { const error = document.createElement('div'); error.className = 'error'; error.textContent = `${t.stage ? t.stage + ': ' : ''}${t.error}`; error.title = t.error; name.append(error); }
     cell(row, bytes(t.total || t.size));
     const progress = cell(row, ''); const pct = t.state === 'completed' ? 100 : Math.min(100, Math.floor((t.bytes || 0) / (t.total || t.size || Infinity) * 100));
     const text = document.createElement('div'); text.className = 'progress-text';
     const percent = document.createElement('span'); percent.textContent = `${pct}%`; const speed = document.createElement('span'); speed.textContent = t.speed ? `${bytes(t.speed)}/s` : bytes(t.bytes || 0); text.append(percent, speed); progress.append(text);
     const bar = document.createElement('div'); bar.className = 'bar'; const fill = document.createElement('span'); fill.style.width = `${pct}%`; bar.append(fill); progress.append(bar);
-    const status = cell(row, ''); const badge = document.createElement('span'); badge.className = `badge ${t.state}`; badge.textContent = labels[t.state] || t.state; status.append(badge);
+    const status = cell(row, ''); const badge = document.createElement(t.error ? 'button' : 'span'); badge.className = `badge ${t.state}`; badge.textContent = labels[t.state] || t.state; badge.title = t.error || t.stage || '';
+    if (t.error) badge.addEventListener('click', () => call('show-error', t.id).catch(e => notice(e.message)));
+    status.append(badge);
     const link = cell(row, ''); const open = document.createElement('button'); open.className = 'original'; open.textContent = '↗'; open.title = '브라우저에서 원본 페이지 열기'; open.addEventListener('click', () => call('open-original', t.id).catch(e => notice(e.message))); link.append(open);
     fragment.append(row);
   }
@@ -59,6 +61,7 @@ action('pause', () => call('pause'));
 action('export', () => call('export-links'));
 action('clear', () => call('clear-completed'));
 action('open-folder', () => call('open-directory'));
+action('diagnostics', () => call('export-diagnostics'));
 $('concurrency').addEventListener('change', async () => { try { await call('concurrency', Number($('concurrency').value)); } catch (e) { notice(e.message); $('concurrency').value = state.concurrency; } });
 $('select-all').addEventListener('change', () => { for (const t of state.tasks) if (!['completed','unsupported'].includes(t.state)) { if ($('select-all').checked) selected.add(t.id); else selected.delete(t.id); } render(state); });
 window.downloader.onState(render); window.downloader.onError(notice);
