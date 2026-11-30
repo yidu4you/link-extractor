@@ -11,6 +11,7 @@ function selectionInfo() {
   $('selected-count').textContent = `${eligible.filter(t => selected.has(t.id)).length}개 선택`;
   $('select-all').checked = eligible.length > 0 && eligible.every(t => selected.has(t.id));
   $('select-all').indeterminate = eligible.some(t => selected.has(t.id)) && !$('select-all').checked;
+  availability();
 }
 function availability() {
   const resetBusy = resetPending || state.resetting;
@@ -19,6 +20,7 @@ function availability() {
   $('import').disabled = $('empty-import').disabled = adding || resetBusy;
   for (const id of ['url-input', 'url-add', 'url-download']) $(id).disabled = adding || resetBusy;
   for (const id of ['start', 'extract', 'clear', 'directory', 'concurrency']) $(id).disabled = resetBusy;
+  $('resume').disabled = resetBusy || !state.tasks.some(t => selected.has(t.id) && ['paused','failed'].includes(t.state) && t.resumeAvailable);
 }
 function render(next) {
   state = next;
@@ -47,6 +49,8 @@ function render(next) {
     const name = cell(row, ''); const icon = document.createElement('span'); icon.className = 'file-icon'; icon.textContent = '↧'; name.append(icon);
     const filename = document.createElement('div'); filename.className = 'filename'; filename.textContent = t.filename; filename.title = t.filename; name.append(filename);
     const host = document.createElement('div'); host.className = 'host'; host.textContent = new URL(t.url).hostname; name.append(host);
+    const resumeText = t.resumeAvailable && ['paused','failed'].includes(t.state) ? `이어받기 가능 · ${bytes(t.bytes)} 저장됨` : t.state === 'downloading' && t.resumeFrom ? `${bytes(t.resumeFrom)} 지점부터 이어받는 중` : t.resumeNote || '';
+    if (resumeText) { const info = document.createElement('div'); info.className = 'resume-info'; info.textContent = resumeText; name.append(info); }
     if (t.error) { const error = document.createElement('div'); error.className = 'error'; error.textContent = `${t.stage ? t.stage + ': ' : ''}${t.error}`; error.title = t.error; name.append(error); }
     cell(row, t.total || t.size ? bytes(t.total || t.size) : '확인 전');
     const progress = cell(row, ''); const pct = t.state === 'completed' ? 100 : Math.min(100, Math.floor((t.bytes || 0) / (t.total || t.size || Infinity) * 100));
@@ -92,6 +96,7 @@ action('directory', () => call('choose-directory'));
 action('start', () => call('start', chosen(), 'download'));
 action('extract', () => call('start', chosen(), 'extract'));
 action('pause', () => call('pause'));
+action('resume', () => call('resume', chosen()));
 action('export', () => call('export-links'));
 action('clear', () => call('clear-completed'));
 action('reset', resetQueue);

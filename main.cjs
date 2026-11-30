@@ -65,6 +65,10 @@ app.whenReady().then(async () => {
     manager.start(ids, mode);
   });
   handle('pause', () => manager.pause(manager.tasks.map(t => t.id)));
+  handle('resume', async ids => {
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) throw new Error('올바르지 않은 이어받기 요청입니다.');
+    await manager.resume(ids);
+  });
   handle('clear-completed', () => manager.clearCompleted());
   handle('reset', async () => {
     if (importing) throw new Error('DLC 가져오기가 끝난 뒤 목록을 초기화해 주세요.');
@@ -144,6 +148,25 @@ app.whenReady().then(async () => {
         while (manager.active.size && Date.now() - started < 5000) await new Promise(resolve => setTimeout(resolve, 20));
         if (manager.tasks[0]?.state !== 'completed' || manager.tasks[0]?.filename !== 'Single-file.zip') throw new Error('Standalone URL immediate download failed');
         await manager.reset();
+        manager.add([filekeeperUrlToFile('https://filekeeper.net/abc456def123/Resume.zip')]);
+        const partial = manager.tasks[0];
+        await manager.allocate(partial); await fs.writeFile(partial.target + '.part', 'te');
+        partial.total = 4; partial.bytes = 2; partial.state = 'paused'; partial.resumeAvailable = true;
+        manager.fetchImpl = async (_url, options) => {
+          if (options.headers.Range !== 'bytes=2-') throw new Error('Resume range did not use saved bytes');
+          return new Response('st', { status: 206, headers: { 'Content-Length': '2', 'Content-Range': 'bytes 2-3/4' } });
+        };
+        await win.webContents.executeJavaScript(`(async () => {
+          const result = await window.downloader.call('state');
+          for (const task of result.value.tasks) selected.add(task.id);
+          render(result.value);
+          if (document.getElementById('resume').disabled || !document.body.textContent.includes('이어받기 가능')) throw new Error('Resume UI did not recognize partial file');
+          await call('resume', chosen());
+        })()`);
+        const resumed = Date.now();
+        while (manager.active.size && Date.now() - resumed < 5000) await new Promise(resolve => setTimeout(resolve, 20));
+        if (partial.state !== 'completed' || await fs.readFile(partial.target, 'utf8') !== 'test') throw new Error('Resume IPC did not complete partial file');
+        await manager.reset();
       } finally { manager.resolver = originalResolver; manager.fetchImpl = originalFetch; manager.directory = originalDirectory; }
       const samples = Array.from({ length: 7 }, (_, i) => ({ url: `https://filekeeper.net/smoke${i}/example.part${i + 1}.zip`, filename: `Example Archive.part${String(i + 1).padStart(2, '0')}.zip`, size: 2147483648 }));
       manager.add(samples);
@@ -163,7 +186,7 @@ app.whenReady().then(async () => {
         const cleared = await win.webContents.executeJavaScript(`window.downloader.call('reset').then(result => { if (!result.ok) throw new Error(result.error); render(result.value.state); return document.getElementById('files').children.length; })`);
         if (cleared !== 0 || manager.tasks.length !== 0 || !await win.webContents.executeJavaScript(`document.getElementById('reset').textContent.includes('초기화')`)) throw new Error('Reset did not clear the queue UI');
       } finally { dialog.showMessageBox = originalDialog; }
-      console.log('SMOKE_OK: standalone URL input, deduplication, immediate download, queue selection and reset');
+      console.log('SMOKE_OK: standalone URL, partial-file resume UI/IPC, queue selection and reset');
       await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
     } catch (e) { console.error(e); app.exit(1); }
   }

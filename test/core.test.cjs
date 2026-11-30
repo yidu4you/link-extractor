@@ -60,9 +60,9 @@ async function settle(manager, predicate, timeout = 7000) {
   const started = Date.now();
   while (!predicate()) { if (Date.now() - started > timeout) throw new Error(`Timed out: ${JSON.stringify(manager.snapshot())}`); await new Promise(r => setTimeout(r, 15)); }
 }
-async function fixture(t) {
+async function fixture(t, { size = 262144, delay = 6, dropFirst = false } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dlc-app-test-'));
-  const data = crypto.randomBytes(262144); let active = 0, peak = 0; const ranges = [];
+  const data = crypto.randomBytes(size); let active = 0, peak = 0, dropped = false; const ranges = [];
   const server = http.createServer((req, res) => {
     active++; peak = Math.max(peak, active);
     let counted = true;
@@ -71,6 +71,9 @@ async function fixture(t) {
     const start = Number(req.headers.range?.match(/bytes=(\d+)-/)?.[1] || 0); ranges.push(start);
     if (req.url === '/html') { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end('not a file'); return; }
     res.writeHead(start ? 206 : 200, { 'Content-Type': 'application/octet-stream', 'Content-Length': data.length - start, ...(start ? { 'Content-Range': `bytes ${start}-${data.length - 1}/${data.length}` } : {}), ETag: '"fixture-v1"' });
+    if (dropFirst && !dropped && start === 0) {
+      dropped = true; res.write(data.subarray(0, 32768)); setTimeout(() => res.destroy(), 20); return;
+    }
     let offset = start;
     const send = () => {
       if (res.destroyed) return;
@@ -78,7 +81,7 @@ async function fixture(t) {
       offset = end;
       // End on the final byte: a Content-Length client need not wait for a later close event.
       if (offset >= data.length) { res.end(chunk); return; }
-      res.write(chunk); setTimeout(send, 6);
+      res.write(chunk); setTimeout(send, delay);
     }; send();
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -308,5 +311,84 @@ test('A failed file releases its slot and the rest of a 21-file queue completes 
     assert.equal(manager.tasks.filter(t => t.state === 'completed').length, 20);
     assert.equal(manager.tasks.filter(t => t.state === 'queued').length, 0);
     assert.equal(peakSlots, 6); assert.ok(f.peak() <= 6);
+  } finally { await manager.shutdown(); }
+});
+test('A dropped connection resumes only missing bytes after obtaining a fresh direct URL', async t => {
+  const f = await fixture(t, { dropFirst: true }); let resolutions = 0;
+  const manager = new DownloadManager({ directory: f.dir, stateFile: path.join(f.dir, 'queue.json'), resolver: async () => `${f.base}/file?token=${++resolutions}` });
+  manager.add([{ url: 'https://filekeeper.net/resume-drop/test', filename: 'dropped.bin', size: f.data.length }]);
+  const task = manager.tasks[0];
+  try {
+    manager.start([task.id]); await settle(manager, () => manager.active.size === 0);
+    assert.equal(task.state, 'failed'); assert.equal(task.resumeAvailable, true);
+    const saved = (await fs.stat(task.target + '.part')).size; assert.equal(saved, 32768);
+    await manager.resume([task.id]); await settle(manager, () => manager.active.size === 0);
+    assert.equal(task.state, 'completed'); assert.equal(resolutions, 2);
+    assert.deepEqual(f.ranges, [0, saved]); assert.equal(task.resumeFrom, saved);
+    assert.deepEqual(await fs.readFile(task.target), f.data);
+  } finally { await manager.shutdown(); }
+});
+test('Reload restores partial size from disk and uses a strong validator when resuming', async t => {
+  const f = await fixture(t); const stateFile = path.join(f.dir, 'queue.json');
+  const original = new DownloadManager({ directory: f.dir, stateFile });
+  original.add([{ url: 'https://filekeeper.net/resume-load/test', filename: 'restored.bin', size: 4 }]);
+  const file = original.tasks[0]; await original.allocate(file);
+  await fs.writeFile(file.target + '.part', 'ab'); file.bytes = 999; file.state = 'downloading'; file.etag = '"v1"';
+  await original.save();
+  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => 'https://edge01.fetchio.cc/d/new-token/restored.bin', fetchImpl: async (_url, options) => {
+    assert.equal(options.headers.Range, 'bytes=2-'); assert.equal(options.headers['If-Range'], '"v1"');
+    assert.equal(options.headers['Accept-Encoding'], 'identity');
+    return new Response('cd', { status: 206, headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '2', 'Content-Range': 'bytes 2-3/4' } });
+  } });
+  try {
+    await manager.load(); const restored = manager.tasks[0];
+    assert.equal(restored.bytes, 2); assert.equal(restored.resumeAvailable, true); assert.equal(restored.state, 'paused');
+    await manager.resume([restored.id]); await settle(manager, () => manager.active.size === 0);
+    assert.equal(restored.state, 'completed'); assert.equal(restored.etag, '"v1"');
+    assert.equal(await fs.readFile(restored.target, 'utf8'), 'abcd');
+  } finally { await original.shutdown(); await manager.shutdown(); }
+});
+test('Weak ETags use Last-Modified instead of an invalid If-Range tag', async t => {
+  const f = await fixture(t); const modified = 'Mon, 30 Nov 2026 00:00:00 GMT';
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => 'https://edge01.fetchio.cc/d/test/file.bin', fetchImpl: async (_url, options) => {
+    assert.equal(options.headers['If-Range'], modified);
+    return new Response('cd', { status: 206, headers: { 'Content-Length': '2', 'Content-Range': 'bytes 2-3/4', 'Last-Modified': modified } });
+  } });
+  manager.add([{ url: 'https://filekeeper.net/weak-tag/test', filename: 'weak.bin', size: 4 }]);
+  const file = manager.tasks[0]; await manager.allocate(file); await fs.writeFile(file.target + '.part', 'ab');
+  file.etag = 'W/"v1"'; file.lastModified = modified; file.state = 'paused';
+  try {
+    await manager.resume([file.id]); await settle(manager, () => manager.active.size === 0);
+    assert.equal(file.state, 'completed'); assert.equal(await fs.readFile(file.target, 'utf8'), 'abcd');
+  } finally { await manager.shutdown(); }
+});
+test('Changed validators or invalid response ranges never append to an existing partial', async t => {
+  const f = await fixture(t);
+  for (const changed of [true, false]) {
+    const manager = new DownloadManager({ directory: f.dir, resolver: async () => 'https://edge01.fetchio.cc/d/test/file.bin', fetchImpl: async () => new Response('cd', { status: 206, headers: { 'Content-Length': '2', 'Content-Range': changed ? 'bytes 2-3/4' : 'bytes 1-2/4', ETag: changed ? '"v2"' : '"v1"' } }) });
+    manager.add([{ url: 'https://filekeeper.net/invalid-range/test', filename: `invalid-${changed}.bin`, size: 4 }]);
+    const file = manager.tasks[0]; await manager.allocate(file); await fs.writeFile(file.target + '.part', 'ab');
+    file.etag = '"v1"'; file.state = 'paused';
+    try {
+      await manager.resume([file.id]); await settle(manager, () => manager.active.size === 0);
+      assert.equal(file.state, 'failed'); assert.equal(file.resumeAvailable, true);
+      assert.equal(await fs.readFile(file.target + '.part', 'utf8'), 'ab');
+    } finally { await manager.shutdown(); }
+  }
+});
+test('Continuous transfer progress still checkpoints resume metadata on disk', async t => {
+  const f = await fixture(t, { size: 1048576, delay: 35 }); const stateFile = path.join(f.dir, 'queue.json');
+  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  manager.add([{ url: 'https://filekeeper.net/checkpoint/test', filename: 'checkpoint.bin', size: f.data.length }]);
+  try {
+    manager.start(manager.tasks.map(t => t.id));
+    await settle(manager, () => manager.tasks[0].bytes > 16384);
+    let saved; const deadline = Date.now() + 2500;
+    do {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      saved = JSON.parse(await fs.readFile(stateFile, 'utf8')).tasks[0];
+    } while (!saved.bytes && Date.now() < deadline);
+    assert.equal(manager.tasks[0].state, 'downloading'); assert.ok(saved.bytes > 0);
+    assert.equal(saved.etag, '"fixture-v1"'); assert.equal(saved.total, f.data.length);
   } finally { await manager.shutdown(); }
 });
