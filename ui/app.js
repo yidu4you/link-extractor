@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-let state = { tasks: [] }, selected = new Set(), noticeTimer, importingDlc = false, resetPending = false;
+let state = { tasks: [] }, selected = new Set(), noticeTimer, importingDlc = false, addingUrl = false, resetPending = false;
 const labels = { pending: '대기', queued: '대기열', resolving: '주소 추출 중', ready: '주소 준비됨', downloading: '다운로드 중', completed: '완료', paused: '일시정지', failed: '실패 · 오류 보기', unsupported: '미지원 호스트' };
 function bytes(n) { if (!n) return '0 B'; const units = ['B','KiB','MiB','GiB','TiB']; const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4); return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`; }
 function notice(message) { $('notice').textContent = message; $('notice').classList.add('show'); clearTimeout(noticeTimer); noticeTimer = setTimeout(() => $('notice').classList.remove('show'), 7000); }
@@ -14,8 +14,10 @@ function selectionInfo() {
 }
 function availability() {
   const resetBusy = resetPending || state.resetting;
-  $('reset').disabled = resetBusy || importingDlc;
-  $('import').disabled = $('empty-import').disabled = importingDlc || resetBusy;
+  const adding = importingDlc || addingUrl;
+  $('reset').disabled = resetBusy || adding;
+  $('import').disabled = $('empty-import').disabled = adding || resetBusy;
+  for (const id of ['url-input', 'url-add', 'url-download']) $(id).disabled = adding || resetBusy;
   for (const id of ['start', 'extract', 'clear', 'directory', 'concurrency']) $(id).disabled = resetBusy;
 }
 function render(next) {
@@ -46,7 +48,7 @@ function render(next) {
     const filename = document.createElement('div'); filename.className = 'filename'; filename.textContent = t.filename; filename.title = t.filename; name.append(filename);
     const host = document.createElement('div'); host.className = 'host'; host.textContent = new URL(t.url).hostname; name.append(host);
     if (t.error) { const error = document.createElement('div'); error.className = 'error'; error.textContent = `${t.stage ? t.stage + ': ' : ''}${t.error}`; error.title = t.error; name.append(error); }
-    cell(row, bytes(t.total || t.size));
+    cell(row, t.total || t.size ? bytes(t.total || t.size) : '확인 전');
     const progress = cell(row, ''); const pct = t.state === 'completed' ? 100 : Math.min(100, Math.floor((t.bytes || 0) / (t.total || t.size || Infinity) * 100));
     const text = document.createElement('div'); text.className = 'progress-text';
     const percent = document.createElement('span'); percent.textContent = `${pct}%`; const speed = document.createElement('span'); speed.textContent = t.speed ? `${bytes(t.speed)}/s` : bytes(t.bytes || 0); text.append(percent, speed); progress.append(text);
@@ -71,8 +73,21 @@ async function resetQueue() {
     if (!result.canceled) { selected.clear(); render(result.state); notice('이전 DLC 목록과 다운로드 기록을 초기화했습니다.'); }
   } finally { resetPending = false; availability(); }
 }
+async function addUrl(startDownload) {
+  if (addingUrl || importingDlc || resetPending || state.resetting) return;
+  addingUrl = true; availability();
+  try {
+    const result = await call('add-url', $('url-input').value, startDownload);
+    const task = result.state.tasks.find(t => t.id === result.id);
+    if (task?.state !== 'completed') selected.add(result.id);
+    render(result.state); $('url-input').value = '';
+    notice(task?.state === 'completed' ? '이미 다운로드가 완료된 파일입니다.' : startDownload ? '파일을 다운로드 대기열에 등록했습니다.' : result.added ? '파일을 목록에 추가했습니다. 선택 후 다운로드를 누르세요.' : '이미 목록에 있는 파일입니다.');
+  } finally { addingUrl = false; availability(); $('url-input').focus(); }
+}
 function chosen() { const ids = [...selected].filter(id => state.tasks.some(t => t.id === id && !['completed','unsupported'].includes(t.state))); if (!ids.length) throw new Error('처리할 파일을 선택해 주세요.'); return ids; }
 action('import', importDlc); action('empty-import', importDlc);
+$('url-form').addEventListener('submit', event => { event.preventDefault(); addUrl(false).catch(e => notice(e.message)); });
+action('url-download', () => addUrl(true));
 action('directory', () => call('choose-directory'));
 action('start', () => call('start', chosen(), 'download'));
 action('extract', () => call('start', chosen(), 'extract'));

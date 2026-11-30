@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 const { once } = require('node:events');
-const { decryptDlc, parseDlcXml, resolveFilekeeper } = require('../lib/links.cjs');
+const { decryptDlc, parseDlcXml, resolveFilekeeper, filekeeperUrlToFile } = require('../lib/links.cjs');
 const { DownloadManager, safeName } = require('../lib/downloads.cjs');
 const { describeError } = require('../lib/errors.cjs');
 const b64 = s => Buffer.from(s).toString('base64');
@@ -121,6 +121,34 @@ test('Filekeeper concurrency is limited to six', () => {
   assert.throws(() => manager.configure({ concurrency: 7 }), /1~6/);
   assert.throws(() => manager.configure({ concurrency: 0 }), /1~6/);
 });
+test('Standalone Filekeeper input accepts shared links and rejects pages without a file code', () => {
+  const file = filekeeperUrlToFile(' filekeeper.net/abc123def456/My%20Archive.rar#fragment ');
+  assert.equal(file.url, 'https://filekeeper.net/abc123def456/My%20Archive.rar');
+  assert.equal(file.filename, 'My Archive.rar'); assert.equal(file.size, 0);
+  const short = filekeeperUrlToFile('http://www.filekeeper.net/abc123def456');
+  assert.equal(short.url, 'https://filekeeper.net/abc123def456'); assert.equal(short.inferFilename, true);
+  for (const bad of ['https://filekeeper.net/download', 'https://filekeeper.net/folder/abc123def456', 'https://filekeeper.net/abc123def456/folder', 'https://filekeeper.net.evil.example/abc123def456', 'https://user:password@filekeeper.net/abc123def456', 'file:///abc123def456', 'https://filekeeper.net/abc123def456\nhttps://filekeeper.net/def123abc456']) assert.throws(() => filekeeperUrlToFile(bad));
+});
+test('Standalone and DLC variants of the same file are not queued twice', async () => {
+  const manager = new DownloadManager({ directory: '.' });
+  const file = { url: 'https://filekeeper.net/abc123def456/archive.rar', filename: 'archive.rar', size: 100 };
+  assert.equal(manager.add([file]), 1);
+  assert.equal(manager.add([filekeeperUrlToFile('https://www.filekeeper.net/abc123def456')]), 0);
+  assert.equal(manager.tasks.length, 1); assert.equal(manager.tasks[0].size, 100);
+  await manager.shutdown();
+});
+test('A standalone short link downloads with the server filename and discovered size', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/My%20Archive.rar' });
+  manager.add([filekeeperUrlToFile('https://filekeeper.net/abc123def456')]);
+  try {
+    manager.start(manager.tasks.map(t => t.id));
+    await settle(manager, () => manager.active.size === 0);
+    const file = manager.tasks[0];
+    assert.equal(file.state, 'completed'); assert.equal(file.filename, 'My Archive.rar');
+    assert.equal(file.total, f.data.length); assert.deepEqual(await fs.readFile(file.target), f.data);
+  } finally { await manager.shutdown(); }
+});
 test('Server ignoring Range restarts the partial file instead of appending', async t => {
   const f = await fixture(t);
   const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file', fetchImpl: (url, options) => fetch(url, { ...options, headers: {} }) });
@@ -139,6 +167,17 @@ test('A completed partial file is finalized after a validated 416 response', asy
   manager.start([task.id]); await settle(manager, () => ['completed','failed'].includes(task.state));
   assert.equal(task.state, 'completed'); assert.deepEqual(await fs.readFile(task.target), f.data);
   await manager.shutdown();
+});
+test('Standalone URL completion can recover using the previously discovered total size', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => 'https://example.test/file.rar', fetchImpl: async () => new Response(null, { status: 416, headers: { 'content-range': `bytes */${f.data.length}` } }) });
+  manager.add([filekeeperUrlToFile('https://filekeeper.net/abc123def456/file.rar')]);
+  const file = manager.tasks[0]; file.total = f.data.length;
+  await manager.allocate(file); await fs.writeFile(file.target + '.part', f.data);
+  try {
+    manager.start([file.id]); await settle(manager, () => manager.active.size === 0);
+    assert.equal(file.state, 'completed'); assert.deepEqual(await fs.readFile(file.target), f.data);
+  } finally { await manager.shutdown(); }
 });
 test('Nested network error codes survive the user-facing error message', () => {
   const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });

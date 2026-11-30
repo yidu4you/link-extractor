@@ -16,13 +16,18 @@
     <div class="sidebar-bottom"><span class="status-dot"></span> Filekeeper 지원<br><small>DLC Downloader · v0.0.1</small></div>
   </aside>
   <main>
-    <header><div class="eyebrow">YOUR FILES, IN ONE PLACE</div><h1>DLC Downloader</h1><p>DLC 링크를 풀고, 파일을 차례대로 가져오세요.</p><button id="import" class="primary">＋ DLC 가져오기</button></header>
+    <header><div class="eyebrow">YOUR FILES, IN ONE PLACE</div><h1>DLC Downloader</h1><p>DLC 또는 Filekeeper URL로 파일을 가져오세요.</p><button id="import" class="primary">＋ DLC 가져오기</button></header>
     <section class="summary" aria-label="다운로드 요약">
       <div><span>전체 파일</span><strong id="total">0 <small>개</small></strong></div>
       <div><span>다운로드 중</span><strong id="running">0 <small>개</small></strong></div>
       <div><span>완료</span><strong id="done">0 <small>개</small></strong></div>
       <div><span>전체 속도</span><strong id="speed">0 <small>B/s</small></strong></div>
     </section>
+    <form id="url-form" class="url-entry">
+      <div class="url-field"><label for="url-input">Filekeeper 단일 URL</label><input id="url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" maxlength="8192" placeholder="https://filekeeper.net/파일코드/파일명" aria-describedby="url-hint"></div>
+      <div class="url-actions"><button id="url-add" type="submit">목록에 추가</button><button id="url-download" type="button" class="primary">추가 후 다운로드</button></div>
+      <p id="url-hint">원본 파일 공유 링크를 넣으세요. 주소창에서 /download로 바뀐 주소는 파일을 식별할 수 없습니다.</p>
+    </form>
     <section class="settings">
       <div class="folder"><span class="setting-label">저장 위치</span><button id="directory" title="저장 폴더 변경"><span id="directory-value">불러오는 중…</span><span>변경 ↗</span></button></div>
       <label class="parallel">동시 다운로드 <input id="concurrency" type="number" min="1" max="6" value="6" aria-label="동시 다운로드 개수"><span>개</span></label>
@@ -30,7 +35,7 @@
     <section class="queue">
       <div class="toolbar"><div class="queue-heading">다운로드 목록 <span id="selected-count">0개 선택</span></div><div class="actions"><button id="extract">주소만 추출</button><button id="start" class="primary">▶ 다운로드</button><button id="pause">Ⅱ 일시정지</button><button id="export">내보내기 ↗</button><button id="clear" title="완료 항목 지우기">완료 지우기</button></div></div>
       <div class="table-wrap"><table><thead><tr><th class="check"><input id="select-all" type="checkbox" aria-label="전체 선택"></th><th>파일명</th><th class="size-col">크기</th><th class="progress-col">진행률</th><th class="state-col">상태</th><th class="link-col">원본</th></tr></thead><tbody id="files"></tbody></table>
-      <div id="empty"><span class="empty-icon">↧</span><h2>첫 DLC 파일을 가져오세요</h2><p>파일 목록과 크기를 확인한 뒤 다운로드할 항목을 선택할 수 있습니다.</p><button id="empty-import">DLC 파일 선택 →</button></div></div>
+      <div id="empty"><span class="empty-icon">↧</span><h2>DLC 파일 또는 Filekeeper URL을 추가하세요</h2><p>위 입력란에 파일 공유 URL을 넣거나 DLC 파일을 가져올 수 있습니다.</p><button id="empty-import">DLC 파일 선택 →</button></div></div>
       <footer><span id="queue-status">준비됨</span><div class="footer-actions"><button id="reset" title="이전 DLC 목록과 다운로드 기록 비우기">목록 초기화</button><button id="diagnostics">진단 정보 저장</button><button id="licenses">라이선스</button><button id="open-folder">저장 폴더 열기 ↗</button></div></footer>
     </section>
     <p class="footnote">직접 주소는 다운로드 시작 시 새로 발급됩니다. 일시정지한 파일은 원래 저장 위치에서 이어받습니다.</p>

@@ -1,7 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { decryptDlc, webUrl } = require('./lib/links.cjs');
+const { decryptDlc, webUrl, filekeeperUrlToFile, fileIdentity } = require('./lib/links.cjs');
 const { DownloadManager } = require('./lib/downloads.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
@@ -30,6 +30,15 @@ app.whenReady().then(async () => {
   manager.on('change', state => { if (!win.isDestroyed()) win.webContents.send('queue-state', state); });
   manager.on('storage-error', message => { if (!win.isDestroyed()) win.webContents.send('app-error', `목록 저장 오류: ${message}`); });
   handle('state', () => manager.snapshot());
+  handle('add-url', (value, startDownload = false) => {
+    if (typeof startDownload !== 'boolean') throw new Error('올바르지 않은 다운로드 요청입니다.');
+    manager.assertNotResetting();
+    const file = filekeeperUrlToFile(value);
+    const added = manager.add([file]);
+    const task = manager.tasks.find(t => fileIdentity(t.url) === fileIdentity(file.url));
+    if (startDownload && task.state !== 'completed') manager.start([task.id], 'download');
+    return { added, id: task.id, state: manager.snapshot() };
+  });
   handle('import-dlc', async () => {
     if (importing) throw new Error('다른 DLC 파일을 읽고 있습니다.');
     manager.assertNotResetting();
@@ -116,6 +125,26 @@ app.whenReady().then(async () => {
       if (!text.includes('DLC Downloader') || !text.includes('DLC 가져오기')) throw new Error('UI did not initialize');
       await fs.mkdir(smokeDirectory, { recursive: true });
       await fs.writeFile(path.join(smokeDirectory, 'app.png'), (await win.webContents.capturePage()).toPNG());
+      const urlAdded = await win.webContents.executeJavaScript(`(async () => {
+        document.getElementById('url-input').value = 'https://filekeeper.net/abc123def456/Example.zip';
+        await addUrl(false);
+        const duplicate = await window.downloader.call('add-url', 'https://www.filekeeper.net/abc123def456', false);
+        const invalid = await window.downloader.call('add-url', 'https://filekeeper.net/download', false);
+        return { rows: document.getElementById('files').children.length, duplicate: duplicate.value.added, invalidRejected: !invalid.ok };
+      })()`);
+      if (urlAdded.rows !== 1 || urlAdded.duplicate !== 0 || !urlAdded.invalidRejected) throw new Error('Standalone URL input validation or deduplication failed');
+      await manager.reset();
+      const originalResolver = manager.resolver, originalFetch = manager.fetchImpl, originalDirectory = manager.directory;
+      try {
+        manager.directory = path.join(smokeDirectory, 'url-downloads');
+        manager.resolver = async () => 'https://edge01.fetchio.cc/d/smoke/Single-file.zip';
+        manager.fetchImpl = async () => new Response('test', { headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '4' } });
+        await win.webContents.executeJavaScript(`(async () => { document.getElementById('url-input').value = 'https://filekeeper.net/def123abc456'; await addUrl(true); })()`);
+        const started = Date.now();
+        while (manager.active.size && Date.now() - started < 5000) await new Promise(resolve => setTimeout(resolve, 20));
+        if (manager.tasks[0]?.state !== 'completed' || manager.tasks[0]?.filename !== 'Single-file.zip') throw new Error('Standalone URL immediate download failed');
+        await manager.reset();
+      } finally { manager.resolver = originalResolver; manager.fetchImpl = originalFetch; manager.directory = originalDirectory; }
       const samples = Array.from({ length: 7 }, (_, i) => ({ url: `https://filekeeper.net/smoke${i}/example.part${i + 1}.zip`, filename: `Example Archive.part${String(i + 1).padStart(2, '0')}.zip`, size: 2147483648 }));
       manager.add(samples);
       manager.tasks[0].state = 'completed'; manager.tasks[0].bytes = samples[0].size;
@@ -134,7 +163,7 @@ app.whenReady().then(async () => {
         const cleared = await win.webContents.executeJavaScript(`window.downloader.call('reset').then(result => { if (!result.ok) throw new Error(result.error); render(result.value.state); return document.getElementById('files').children.length; })`);
         if (cleared !== 0 || manager.tasks.length !== 0 || !await win.webContents.executeJavaScript(`document.getElementById('reset').textContent.includes('초기화')`)) throw new Error('Reset did not clear the queue UI');
       } finally { dialog.showMessageBox = originalDialog; }
-      console.log('SMOKE_OK: renderer, preload IPC, queue selection, reset cancellation and confirmation');
+      console.log('SMOKE_OK: standalone URL input, deduplication, immediate download, queue selection and reset');
       await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
     } catch (e) { console.error(e); app.exit(1); }
   }
