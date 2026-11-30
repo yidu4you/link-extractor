@@ -72,7 +72,7 @@ async function fixture(t) {
     const send = () => { if (res.destroyed) return; if (offset >= data.length) { res.end(); return; } const end = Math.min(offset + 8192, data.length); res.write(data.subarray(offset, end)); offset = end; setTimeout(send, 6); }; send();
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
-  t.after(async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); await fs.rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { server.closeAllConnections(); await new Promise(r => server.close(r)); await fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); });
   return { dir, data, base: `http://127.0.0.1:${server.address().port}`, ranges, peak: () => peak };
 }
 test('Queue enforces concurrency, pauses, resumes after reload, and preserves existing files', async t => {
@@ -163,4 +163,31 @@ test('Unusable destination fails before making a network request', async t => {
 test('Permission and disk space errors are distinguished from network errors', () => {
   assert.match(describeError(Object.assign(new Error('open denied'), { code: 'EACCES' })), /접근할 권한/);
   assert.match(describeError(Object.assign(new Error('disk full'), { code: 'ENOSPC' })), /공간 또는 할당량/);
+});
+test('Reset stops active and queued work, persists an empty history, and preserves files and settings', async t => {
+  const f = await fixture(t); const stateFile = path.join(f.dir, 'queue.json');
+  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  manager.configure({ concurrency: 1 });
+  manager.add([0,1,2].map(i => ({ url: `https://filekeeper.net/reset${i}/test.bin`, filename: `reset${i}.bin`, size: f.data.length })));
+  const [completed, downloading, queued] = manager.tasks;
+  completed.state = 'completed'; completed.target = path.join(f.dir, 'completed.bin');
+  await fs.writeFile(completed.target, 'keep completed file');
+  manager.start([downloading.id, queued.id]);
+  await settle(manager, () => downloading.bytes > 16384);
+  const part = downloading.target + '.part';
+  const reset = manager.reset();
+  assert.throws(() => manager.start([queued.id]), /목록 초기화/);
+  assert.throws(() => manager.add([{ url: 'https://filekeeper.net/new/test', filename: 'test' }]), /목록 초기화/);
+  await reset;
+  assert.equal(manager.active.size, 0); assert.deepEqual(manager.tasks, []);
+  assert.equal(await fs.readFile(completed.target, 'utf8'), 'keep completed file');
+  const partialData = await fs.readFile(part);
+  assert.ok(partialData.length > 0); assert.deepEqual(partialData, f.data.subarray(0, partialData.length));
+  assert.equal(f.ranges.length, 1); assert.equal(queued.target, '');
+  const restored = new DownloadManager({ directory: 'unused', stateFile });
+  await restored.load(); assert.deepEqual(restored.tasks, []);
+  assert.equal(restored.directory, f.dir); assert.equal(restored.concurrency, 1);
+  // The same DLC can be imported again after its previous history has been reset.
+  assert.equal(restored.add([{ url: downloading.url, filename: downloading.filename, size: downloading.size }]), 1);
+  await manager.shutdown(); await restored.shutdown();
 });

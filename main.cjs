@@ -32,6 +32,7 @@ app.whenReady().then(async () => {
   handle('state', () => manager.snapshot());
   handle('import-dlc', async () => {
     if (importing) throw new Error('다른 DLC 파일을 읽고 있습니다.');
+    manager.assertNotResetting();
     importing = true;
     try {
       const choice = await dialog.showOpenDialog(win, { title: 'DLC 파일 가져오기', filters: [{ name: 'Download Link Container', extensions: ['dlc'] }], properties: ['openFile', 'multiSelections'] });
@@ -56,6 +57,18 @@ app.whenReady().then(async () => {
   });
   handle('pause', () => manager.pause(manager.tasks.map(t => t.id)));
   handle('clear-completed', () => manager.clearCompleted());
+  handle('reset', async () => {
+    if (importing) throw new Error('DLC 가져오기가 끝난 뒤 목록을 초기화해 주세요.');
+    manager.assertNotResetting();
+    const result = await dialog.showMessageBox(win, {
+      type: 'question', title: '목록 초기화', message: '이전 DLC 목록과 다운로드 기록을 비울까요?',
+      detail: '진행 중인 작업을 중지하고 목록·진행 상태·추출 주소를 비웁니다.\n다운로드한 파일과 .part 파일, 저장 위치·동시 개수 설정은 유지됩니다.',
+      buttons: ['취소', '초기화'], defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (result.response !== 1) return { canceled: true };
+    await manager.reset();
+    return { canceled: false, state: manager.snapshot() };
+  });
   handle('show-error', async id => {
     const task = manager.tasks.find(t => t.id === id);
     if (!task?.error) return;
@@ -108,8 +121,16 @@ app.whenReady().then(async () => {
       const checked = await win.webContents.executeJavaScript(`document.getElementById('selected-count').textContent`);
       if (checked !== '6개 선택') throw new Error('Queue selection rendering failed');
       await fs.writeFile(path.join(smokeDirectory, 'queue.png'), (await win.webContents.capturePage()).toPNG());
-      console.log('SMOKE_OK: renderer, preload IPC, initial queue and screenshot');
-      manager.tasks = []; // Do not retain synthetic smoke rows.
+      const originalDialog = dialog.showMessageBox;
+      try {
+        dialog.showMessageBox = async () => ({ response: 0 });
+        const canceled = await win.webContents.executeJavaScript(`window.downloader.call('reset')`);
+        if (!canceled.ok || !canceled.value.canceled || manager.tasks.length !== 7) throw new Error('Reset cancellation changed queue');
+        dialog.showMessageBox = async () => ({ response: 1 });
+        const cleared = await win.webContents.executeJavaScript(`window.downloader.call('reset').then(result => { if (!result.ok) throw new Error(result.error); render(result.value.state); return document.getElementById('files').children.length; })`);
+        if (cleared !== 0 || manager.tasks.length !== 0 || !await win.webContents.executeJavaScript(`document.getElementById('reset').textContent.includes('초기화')`)) throw new Error('Reset did not clear the queue UI');
+      } finally { dialog.showMessageBox = originalDialog; }
+      console.log('SMOKE_OK: renderer, preload IPC, queue selection, reset cancellation and confirmation');
       await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
     } catch (e) { console.error(e); app.exit(1); }
   }

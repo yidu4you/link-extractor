@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-let state = { tasks: [] }, selected = new Set(), noticeTimer;
+let state = { tasks: [] }, selected = new Set(), noticeTimer, importingDlc = false, resetPending = false;
 const labels = { pending: '대기', queued: '대기열', resolving: '주소 추출 중', ready: '주소 준비됨', downloading: '다운로드 중', completed: '완료', paused: '일시정지', failed: '실패 · 오류 보기', unsupported: '미지원 호스트' };
 function bytes(n) { if (!n) return '0 B'; const units = ['B','KiB','MiB','GiB','TiB']; const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4); return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`; }
 function notice(message) { $('notice').textContent = message; $('notice').classList.add('show'); clearTimeout(noticeTimer); noticeTimer = setTimeout(() => $('notice').classList.remove('show'), 7000); }
@@ -11,6 +11,12 @@ function selectionInfo() {
   $('selected-count').textContent = `${eligible.filter(t => selected.has(t.id)).length}개 선택`;
   $('select-all').checked = eligible.length > 0 && eligible.every(t => selected.has(t.id));
   $('select-all').indeterminate = eligible.some(t => selected.has(t.id)) && !$('select-all').checked;
+}
+function availability() {
+  const resetBusy = resetPending || state.resetting;
+  $('reset').disabled = resetBusy || importingDlc;
+  $('import').disabled = $('empty-import').disabled = importingDlc || resetBusy;
+  for (const id of ['start', 'extract', 'clear', 'directory', 'concurrency']) $(id).disabled = resetBusy;
 }
 function render(next) {
   state = next;
@@ -24,7 +30,7 @@ function render(next) {
   $('directory').title = state.directory;
   if (document.activeElement !== $('concurrency')) $('concurrency').value = state.concurrency;
   $('empty').hidden = state.tasks.length > 0;
-  $('queue-status').textContent = state.active ? `${state.active}개 작업 실행 중 · 동시 ${state.concurrency}개` : `${state.tasks.length}개 파일 · 준비됨`;
+  $('queue-status').textContent = state.resetting ? '목록 초기화 중…' : state.active ? `${state.active}개 작업 실행 중 · 동시 ${state.concurrency}개` : `${state.tasks.length}개 파일 · 준비됨`;
   const fragment = document.createDocumentFragment();
   for (const t of state.tasks) {
     const row = document.createElement('tr');
@@ -45,12 +51,19 @@ function render(next) {
     const link = cell(row, ''); const open = document.createElement('button'); open.className = 'original'; open.textContent = '↗'; open.title = '브라우저에서 원본 페이지 열기'; open.addEventListener('click', () => call('open-original', t.id).catch(e => notice(e.message))); link.append(open);
     fragment.append(row);
   }
-  $('files').replaceChildren(fragment); selectionInfo();
+  $('files').replaceChildren(fragment); selectionInfo(); availability();
 }
 async function importDlc() {
-  $('import').disabled = true; $('empty-import').disabled = true; $('import').textContent = 'DLC 복호화 중…';
+  importingDlc = true; availability(); $('import').textContent = 'DLC 복호화 중…';
   try { const result = await call('import-dlc'); if (!result.canceled) { const next = await call('state'); for (const t of next.tasks) if (t.state === 'pending') selected.add(t.id); render(next); notice(`${result.added}개 파일을 가져왔습니다.`); } }
-  finally { $('import').disabled = false; $('empty-import').disabled = false; $('import').textContent = '＋ DLC 가져오기'; }
+  finally { importingDlc = false; availability(); $('import').textContent = '＋ DLC 가져오기'; }
+}
+async function resetQueue() {
+  resetPending = true; availability();
+  try {
+    const result = await call('reset');
+    if (!result.canceled) { selected.clear(); render(result.state); notice('이전 DLC 목록과 다운로드 기록을 초기화했습니다.'); }
+  } finally { resetPending = false; availability(); }
 }
 function chosen() { const ids = [...selected].filter(id => state.tasks.some(t => t.id === id && !['completed','unsupported'].includes(t.state))); if (!ids.length) throw new Error('처리할 파일을 선택해 주세요.'); return ids; }
 action('import', importDlc); action('empty-import', importDlc);
@@ -60,6 +73,7 @@ action('extract', () => call('start', chosen(), 'extract'));
 action('pause', () => call('pause'));
 action('export', () => call('export-links'));
 action('clear', () => call('clear-completed'));
+action('reset', resetQueue);
 action('open-folder', () => call('open-directory'));
 action('diagnostics', () => call('export-diagnostics'));
 $('concurrency').addEventListener('change', async () => { try { await call('concurrency', Number($('concurrency').value)); } catch (e) { notice(e.message); $('concurrency').value = state.concurrency; } });
