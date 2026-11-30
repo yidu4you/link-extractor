@@ -14,6 +14,10 @@ on:
         description: '릴리즈 태그 (비우면 package.json 버전 사용)'
         type: string
         required: false
+      replace_existing:
+        description: '기존 릴리즈의 EXE 교체 및 태그를 이번 소스로 갱신'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -82,17 +86,35 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.windows.outputs.release_tag }}
           RELEASE_SHA: ${{ github.sha }}
+          REPLACE_EXISTING: ${{ github.event_name == 'workflow_dispatch' && inputs.replace_existing }}
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+          exists=false
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then exists=true; fi
+          if [[ "$exists" == true && "$REPLACE_EXISTING" != true ]]; then
             echo '이미 존재하는 릴리즈는 덮어쓰지 않습니다.' >&2
             exit 1
           fi
           existing_sha=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha 2>/dev/null || true)
-          if [[ -n "$existing_sha" && "$existing_sha" != "$RELEASE_SHA" ]]; then
+          if [[ -n "$existing_sha" && "$existing_sha" != "$RELEASE_SHA" && "$REPLACE_EXISTING" != true ]]; then
             echo '동일한 태그가 다른 커밋을 가리킵니다.' >&2
             exit 1
+          fi
+          if [[ "$exists" == true ]]; then
+            immutable=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" --jq .immutable)
+            if [[ "$immutable" == true ]]; then
+              echo '변경 불가 릴리즈는 교체할 수 없습니다.' >&2
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" artifacts/*.exe artifacts/SHA256SUMS.txt --clobber
+            if [[ "$existing_sha" != "$RELEASE_SHA" ]]; then
+              gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$RELEASE_TAG" -f sha="$RELEASE_SHA" -F force=true
+            fi
+            gh release view "$RELEASE_TAG" --json body --jq .body > release-notes.txt
+            printf '\n\n### 실행 파일 갱신\n동일 버전의 EXE를 새 빌드로 교체했습니다. 소스 커밋: `%s`\n' "$RELEASE_SHA" >> release-notes.txt
+            gh release edit "$RELEASE_TAG" --notes-file release-notes.txt --latest
+            exit 0
           fi
           extra=()
           if [[ "$RELEASE_TAG" == *-* ]]; then extra+=(--prerelease); fi
