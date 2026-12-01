@@ -5,106 +5,47 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { once, EventEmitter } = require('node:events');
+const { once } = require('node:events');
 const { decryptDlc, parseDlcXml, resolveFilekeeper, filekeeperUrlToFile, sharedUrlToFile, supports, fileIdentity } = require('../lib/links.cjs');
-const { createDatanodesResolver, isDatanodesServer } = require('../lib/datanodes.cjs');
 const { DownloadManager, safeName } = require('../lib/downloads.cjs');
 const { describeError } = require('../lib/errors.cjs');
 const b64 = s => Buffer.from(s).toString('base64');
 
-function datanodesBrowser() {
-  const windows = [], sessions = [];
-  class Browser extends EventEmitter {
-    constructor(options) { super(); this.options = options; this.webContents = new EventEmitter(); this.webContents.setWindowOpenHandler = fn => { this.popup = fn; }; windows.push(this); }
-    loadURL(url) { this.url = url; return Promise.resolve(); }
-    isDestroyed() { return !!this.destroyed; }
-    destroy() { this.destroyed = true; this.emit('closed'); }
-  }
-  const session = { fromPartition: partition => {
-    const s = new EventEmitter(); s.partition = partition;
-    s.setPermissionRequestHandler = fn => { s.permission = fn; }; s.setPermissionCheckHandler = fn => { s.checkPermission = fn; };
-    s.fetch = async (url, options) => { s.request = { url, options }; return new Response('ok'); };
-    sessions.push(s); return s;
-  } };
-  const resolve = createDatanodesResolver({ BrowserWindow: Browser, session });
-  const capture = (index, url = 'https://s1.datanodes.to/d/token/test.bin') => {
-    let prevented = false;
-    sessions[index].emit('will-download', { preventDefault() { prevented = true; } }, { getURL: () => url, getFilename: () => 'named.bin' }, windows[index].webContents);
-    assert.ok(prevented);
-  };
-  return { windows, sessions, resolve, capture };
-}
-
-test('Datanodes shared URLs and DLC deduplicate within the host while Filekeeper stays distinct', () => {
-  const short = sharedUrlToFile('datanodes.to/abc123def456');
-  assert.equal(short.url, 'https://datanodes.to/abc123def456'); assert.ok(short.inferFilename); assert.ok(supports(short.url));
-  assert.equal(fileIdentity(short.url), fileIdentity('http://www.datanodes.to/abc123def456/named.bin'));
-  assert.notEqual(fileIdentity(short.url), fileIdentity('https://filekeeper.net/abc123def456'));
-  assert.equal(sharedUrlToFile('https://datanodes.to/abc123def456/a%20b.zip').filename, 'a b.zip');
-  for (const url of ['https://datanodes.to/download', 'https://datanodes.to/abc123def456/folder', 'https://datanodes.to.evil.example/abc123def456', 'https://user@datanodes.to/abc123def456']) assert.throws(() => sharedUrlToFile(url));
-  assert.ok(isDatanodesServer('https://s1.datanodes.to/d/file'));
-  for (const url of ['http://s1.datanodes.to/d/file', 'https://datanodes.to.evil.example/d/file', 'https://evildatanodes.to/d/file', 'https://user@s1.datanodes.to/file']) assert.ok(!isDatanodesServer(url));
-});
-
-test('Datanodes captures a user-triggered file in an isolated window and reuses session fetch', async () => {
-  const f = datanodesBrowser(), pending = f.resolve('https://datanodes.to/abc123def456');
-  await new Promise(resolve => setImmediate(resolve));
-  const b = f.windows[0]; assert.equal(b.options.webPreferences.nodeIntegration, false); assert.equal(b.options.webPreferences.sandbox, true);
-  assert.equal(b.options.webPreferences.preload, undefined); assert.equal(b.popup().action, 'deny'); assert.equal(f.sessions[0].checkPermission(), false);
-  let denied = false; b.webContents.emit('will-navigate', { preventDefault() { denied = true; } }, 'https://ads.example/'); assert.ok(denied);
-  f.capture(0); const result = await pending;
-  assert.equal(result.filename, 'named.bin'); assert.ok(b.destroyed); assert.equal(f.sessions[0].listenerCount('will-download'), 0);
-  await result.fetchImpl(result.url, { headers: { Range: 'bytes=2-' } });
-  assert.equal(f.sessions[0].request.options.headers.Range, 'bytes=2-'); assert.equal(f.sessions[0].request.options.headers.Referer, 'https://datanodes.to/download');
-  await result.dispose();
-  const reused = f.resolve('https://datanodes.to/abc123def457'); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(f.sessions.length, 1);
-  f.sessions[0].emit('will-download', { preventDefault() {} }, { getURL: () => 'https://s1.datanodes.to/d/next', getFilename: () => 'next.bin' }, f.windows[1].webContents);
-  await (await reused).dispose();
-});
-
-test('Existing unsupported Datanodes DLC entries become selectable after reload', async t => {
+test('Datanodes URLs are rejected and imported DLC entries remain unsupported', async t => {
+  assert.equal(supports('https://datanodes.to/abc123def456'), false);
+  assert.throws(() => sharedUrlToFile('https://datanodes.to/abc123def456'), /Filekeeper/);
   const f = await fixture(t), stateFile = path.join(f.dir, 'queue.json');
-  await fs.writeFile(stateFile, JSON.stringify({ tasks: [{ id: 'old', url: 'https://datanodes.to/abc123def456', filename: 'old.bin', state: 'unsupported' }] }));
-  const manager = new DownloadManager({ directory: f.dir, stateFile });
-  try { await manager.load(); assert.equal(manager.tasks[0].state, 'pending'); }
-  finally { await manager.shutdown(); }
+  const part = path.join(f.dir, 'saved.bin.part'); await fs.writeFile(part, 'ab');
+  const tasks = ['pending', 'queued', 'resolving', 'downloading', 'paused', 'failed', 'ready', 'unsupported', 'completed'].map((state, i) => ({
+    id: String(i), url: 'https://datanodes.to/abc123def456', filename: 'saved.bin', state,
+    target: part.slice(0, -5), bytes: 2, directUrl: 'https://s1.datanodes.to/expired', stage: 'old auth hint'
+  }));
+  await fs.writeFile(stateFile, JSON.stringify({ tasks }));
+  let calls = 0;
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, resolver: async () => { calls++; throw Error('Must not resolve'); } });
+  try {
+    await manager.load();
+    assert.ok(manager.tasks.slice(0, -1).every(task => task.state === 'unsupported' && !task.directUrl && !task.stage));
+    assert.equal(manager.tasks.at(-1).state, 'completed');
+    manager.add([{ url: 'https://datanodes.to/def123abc456', filename: 'other.bin' }]);
+    assert.equal(manager.tasks.at(-1).state, 'unsupported');
+    manager.start(manager.tasks.map(task => task.id));
+    assert.equal(calls, 0); assert.equal(manager.active.size, 0);
+    assert.equal(await fs.readFile(part, 'utf8'), 'ab');
+    await manager.save();
+    assert.ok(!String(await fs.readFile(stateFile)).includes('https://s1.datanodes.to/expired'));
+  } finally { await manager.shutdown(); }
 });
 
-test('Datanodes authentication windows serialize and queued cancellation does not block later work', async () => {
-  const f = datanodesBrowser(), controller = new AbortController();
-  const first = f.resolve('https://datanodes.to/abc123def456');
-  const second = f.resolve('https://datanodes.to/abc123def457', { signal: controller.signal });
-  const rejected = assert.rejects(second, /abort/i);
-  const third = f.resolve('https://datanodes.to/abc123def458');
-  await new Promise(resolve => setImmediate(resolve)); assert.equal(f.windows.length, 1);
-  controller.abort(); await rejected; f.capture(0); await first;
-  await new Promise(resolve => setImmediate(resolve)); assert.equal(f.windows.length, 2);
-  f.capture(1); await third;
-});
-
-test('Datanodes active cancellation, close and unrelated server downloads fail cleanly', async () => {
-  for (const mode of ['abort', 'close', 'foreign']) {
-    const f = datanodesBrowser(), controller = new AbortController();
-    const pending = f.resolve('https://datanodes.to/abc123def456', { signal: controller.signal });
-    const rejected = assert.rejects(pending);
-    await new Promise(resolve => setImmediate(resolve));
-    if (mode === 'abort') controller.abort();
-    else if (mode === 'close') f.windows[0].destroy();
-    else f.capture(0, 'https://ads.example/file.exe');
-    await rejected; assert.ok(f.windows[0].destroyed); assert.equal(f.sessions[0].listenerCount('will-download'), 0);
-  }
-});
-
-test('Datanodes resolver metadata feeds normal queue download and fresh-session resume without persisting functions', async t => {
+test('Resolver metadata feeds normal queue download and fresh-session resume without persisting functions', async t => {
   const f = await fixture(t), stateFile = path.join(f.dir, 'queue.json'); let resolved = 0;
-  const manager = new DownloadManager({ directory: f.dir, stateFile, fetchImpl: async () => { throw Error('Wrong fetch'); }, resolver: async () => ({ url: 'https://s1.datanodes.to/d/fresh' + ++resolved, filename: 'real.bin', fetchImpl: async (_url, options) => {
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, fetchImpl: async () => { throw Error('Wrong fetch'); }, resolver: async () => ({ url: 'https://edge01.fetchio.cc/d/fresh' + ++resolved, filename: 'real.bin', fetchImpl: async (_url, options) => {
     if (resolved === 1) return new Response('ab', { headers: { 'Content-Length': '4' } });
     assert.equal(options.headers.Range, 'bytes=2-');
     return new Response('cd', { status: 206, headers: { 'Content-Length': '2', 'Content-Range': 'bytes 2-3/4' } });
   } }) });
   try {
-    manager.add([sharedUrlToFile('https://datanodes.to/abc123def456')]); const task = manager.tasks[0];
+    manager.add([sharedUrlToFile('https://filekeeper.net/abc123def456')]); const task = manager.tasks[0];
     manager.start([task.id]); await settle(manager, () => manager.active.size === 0);
     assert.equal(task.state, 'failed'); assert.equal(task.filename, 'real.bin'); assert.equal(task.bytes, 2);
     await manager.resume([task.id]); await settle(manager, () => manager.active.size === 0);
@@ -115,7 +56,7 @@ test('Datanodes resolver metadata feeds normal queue download and fresh-session 
 
 test('Folder changes persist and resume copied partials in the chosen directory after reload', async t => {
   const f = await fixture(t), a = path.join(f.dir, 'a'), b = path.join(f.dir, 'b'), stateFile = path.join(f.dir, 'queue.json');
-  const original = new DownloadManager({ directory: a, stateFile });
+  const original = new DownloadManager({ retryLimit: 0, directory: a, stateFile });
   let restored;
   try {
     original.add([{ url: 'https://filekeeper.net/migrate/file', filename: 'file.bin', size: f.data.length }]);
@@ -129,7 +70,7 @@ test('Folder changes persist and resume copied partials in the chosen directory 
     await fs.writeFile(path.join(b, 'file.bin'), 'existing');
     await original.changeDirectory(b, true);
     assert.equal(path.basename(original.tasks[0].target), 'file (2).bin');
-    restored = new DownloadManager({ directory: path.join(f.dir, 'default'), stateFile, resolver: async () => f.base + '/file' });
+    restored = new DownloadManager({ retryLimit: 0, directory: path.join(f.dir, 'default'), stateFile, resolver: async () => f.base + '/file' });
     await restored.load();
     assert.equal(restored.directory, b);
     assert.equal(restored.tasks[0].destinationDirectory, b);
@@ -143,7 +84,7 @@ test('Folder changes persist and resume copied partials in the chosen directory 
 });
 
 test('Missing partial never resumes to a default path', async t => {
-  const f = await fixture(t), manager = new DownloadManager({ directory: f.dir });
+  const f = await fixture(t), manager = new DownloadManager({ retryLimit: 0, directory: f.dir });
   try {
     manager.add([{ url: 'https://filekeeper.net/missing/file', filename: 'missing.bin' }]);
     const task = manager.tasks[0]; await manager.allocate(task); task.bytes = 100; task.state = 'paused';
@@ -156,7 +97,7 @@ test('Missing partial never resumes to a default path', async t => {
 
 test('Removal keeps completed files, deletes active partials and queued rows, and continues remaining queue', async t => {
   const f = await fixture(t), stateFile = path.join(f.dir, 'queue.json');
-  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
   try {
     manager.configure({ concurrency: 1 });
     manager.add([0,1,2,3].map(i => ({ url: `https://filekeeper.net/remove${i}/file`, filename: `remove${i}.bin`, size: f.data.length })));
@@ -175,7 +116,7 @@ test('Removal keeps completed files, deletes active partials and queued rows, an
 });
 
 test('Failed partial deletion retains the row for retry without deleting directories', async t => {
-  const f = await fixture(t), manager = new DownloadManager({ directory: f.dir });
+  const f = await fixture(t), manager = new DownloadManager({ retryLimit: 0, directory: f.dir });
   try {
     manager.add([{ url: 'https://filekeeper.net/deletefail/file', filename: 'locked.bin' }]);
     const task = manager.tasks[0]; task.target = path.join(f.dir, 'locked.bin'); await fs.mkdir(task.target + '.part');
@@ -264,7 +205,7 @@ async function fixture(t, { size = 262144, delay = 6, dropFirst = false } = {}) 
 }
 test('Queue enforces concurrency, pauses, resumes after reload, and preserves existing files', async t => {
   const f = await fixture(t); const stateFile = path.join(f.dir, 'queue.json');
-  let manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  let manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
   manager.configure({ concurrency: 2 });
   manager.add([0,1,2].map(i => ({ url: `https://filekeeper.net/code${i}/test.bin`, filename: 'test.bin', size: f.data.length })));
   await fs.writeFile(path.join(f.dir, 'test.bin'), 'existing');
@@ -272,7 +213,7 @@ test('Queue enforces concurrency, pauses, resumes after reload, and preserves ex
   await settle(manager, () => manager.tasks.some(t => t.bytes > 20000));
   await manager.shutdown();
   const partial = manager.tasks.filter(t => t.target); assert.ok(partial.length >= 1);
-  manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
   await manager.load(); manager.start(manager.tasks.map(t => t.id));
   await settle(manager, () => manager.tasks.every(t => t.state === 'completed'));
   assert.ok(f.peak() <= 2); assert.ok(f.ranges.some(n => n > 0));
@@ -283,7 +224,7 @@ test('Queue enforces concurrency, pauses, resumes after reload, and preserves ex
 });
 test('HTML responses fail without creating a completed file; extraction does not download', async t => {
   const f = await fixture(t);
-  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/html' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => f.base + '/html' });
   manager.add([{ url: 'https://filekeeper.net/abc/test', filename: '..\\CON.txt', size: 100 }]);
   manager.start(manager.tasks.map(t => t.id), 'extract'); await settle(manager, () => manager.tasks[0].state === 'ready');
   assert.equal(manager.tasks[0].target, '');
@@ -293,7 +234,7 @@ test('HTML responses fail without creating a completed file; extraction does not
   await manager.shutdown();
 });
 test('Filekeeper concurrency is limited to six', () => {
-  const manager = new DownloadManager({ directory: '.' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: '.' });
   assert.equal(manager.concurrency, 6);
   assert.throws(() => manager.configure({ concurrency: 7 }), /1~6/);
   assert.throws(() => manager.configure({ concurrency: 0 }), /1~6/);
@@ -307,7 +248,7 @@ test('Standalone Filekeeper input accepts shared links and rejects pages without
   for (const bad of ['https://filekeeper.net/download', 'https://filekeeper.net/folder/abc123def456', 'https://filekeeper.net/abc123def456/folder', 'https://filekeeper.net.evil.example/abc123def456', 'https://user:password@filekeeper.net/abc123def456', 'file:///abc123def456', 'https://filekeeper.net/abc123def456\nhttps://filekeeper.net/def123abc456']) assert.throws(() => filekeeperUrlToFile(bad));
 });
 test('Standalone and DLC variants of the same file are not queued twice', async () => {
-  const manager = new DownloadManager({ directory: '.' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: '.' });
   const file = { url: 'https://filekeeper.net/abc123def456/archive.rar', filename: 'archive.rar', size: 100 };
   assert.equal(manager.add([file]), 1);
   assert.equal(manager.add([filekeeperUrlToFile('https://www.filekeeper.net/abc123def456')]), 0);
@@ -316,7 +257,7 @@ test('Standalone and DLC variants of the same file are not queued twice', async 
 });
 test('A standalone short link downloads with the server filename and discovered size', async t => {
   const f = await fixture(t);
-  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/My%20Archive.rar' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => f.base + '/My%20Archive.rar' });
   manager.add([filekeeperUrlToFile('https://filekeeper.net/abc123def456')]);
   try {
     manager.start(manager.tasks.map(t => t.id));
@@ -326,19 +267,21 @@ test('A standalone short link downloads with the server filename and discovered 
     assert.equal(file.total, f.data.length); assert.deepEqual(await fs.readFile(file.target), f.data);
   } finally { await manager.shutdown(); }
 });
-test('Server ignoring Range restarts the partial file instead of appending', async t => {
+test('Server ignoring Range preserves the partial file and stops without restarting', async t => {
   const f = await fixture(t);
-  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file', fetchImpl: (url, options) => fetch(url, { ...options, headers: {} }) });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => f.base + '/file', fetchImpl: (url, options) => fetch(url, { ...options, headers: {} }) });
   manager.add([{ url: 'https://filekeeper.net/restart/test', filename: 'restart.bin', size: f.data.length }]);
   const task = manager.tasks[0]; await manager.allocate(task);
   await fs.writeFile(task.target + '.part', f.data.subarray(0, 1000));
   manager.start([task.id]); await settle(manager, () => ['completed','failed'].includes(task.state));
-  assert.equal(task.state, 'completed'); assert.deepEqual(await fs.readFile(task.target), f.data);
+  assert.equal(task.state, 'failed'); assert.match(task.error, /부분 파일은 보존/);
+  assert.deepEqual(await fs.readFile(task.target + '.part'), f.data.subarray(0, 1000));
+  await assert.rejects(fs.access(task.target));
   await manager.shutdown();
 });
 test('A completed partial file is finalized after a validated 416 response', async t => {
   const f = await fixture(t);
-  const manager = new DownloadManager({ directory: f.dir, resolver: async () => 'https://example.test/file', fetchImpl: async () => new Response(null, { status: 416, headers: { 'content-range': `bytes */${f.data.length}` } }) });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => 'https://example.test/file', fetchImpl: async () => new Response(null, { status: 416, headers: { 'content-range': `bytes */${f.data.length}` } }) });
   manager.add([{ url: 'https://filekeeper.net/complete/test', filename: 'complete.bin', size: f.data.length }]);
   const task = manager.tasks[0]; await manager.allocate(task); await fs.writeFile(task.target + '.part', f.data);
   manager.start([task.id]); await settle(manager, () => ['completed','failed'].includes(task.state));
@@ -347,7 +290,7 @@ test('A completed partial file is finalized after a validated 416 response', asy
 });
 test('Standalone URL completion can recover using the previously discovered total size', async t => {
   const f = await fixture(t);
-  const manager = new DownloadManager({ directory: f.dir, resolver: async () => 'https://example.test/file.rar', fetchImpl: async () => new Response(null, { status: 416, headers: { 'content-range': `bytes */${f.data.length}` } }) });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => 'https://example.test/file.rar', fetchImpl: async () => new Response(null, { status: 416, headers: { 'content-range': `bytes */${f.data.length}` } }) });
   manager.add([filekeeperUrlToFile('https://filekeeper.net/abc123def456/file.rar')]);
   const file = manager.tasks[0]; file.total = f.data.length;
   await manager.allocate(file); await fs.writeFile(file.target + '.part', f.data);
@@ -365,7 +308,7 @@ test('Nested network error codes survive the user-facing error message', () => {
 });
 test('Failed task records the precise resolver stage and network cause', async () => {
   const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
-  const manager = new DownloadManager({ directory: '.', resolver: async (_url, { onStage }) => { onStage('직접 다운로드 주소 발급'); throw new TypeError('fetch failed', { cause }); } });
+  const manager = new DownloadManager({ retryLimit: 0, directory: '.', resolver: async (_url, { onStage }) => { onStage('직접 다운로드 주소 발급'); throw new TypeError('fetch failed', { cause }); } });
   manager.add([{ url: 'https://filekeeper.net/failed/test', filename: 'test.bin', size: 1 }]);
   manager.start(manager.tasks.map(t => t.id), 'extract');
   await settle(manager, () => manager.tasks[0].state === 'failed');
@@ -377,7 +320,7 @@ test('Failed task records the precise resolver stage and network cause', async (
 test('Unusable destination fails before making a network request', async t => {
   const f = await fixture(t); const destination = path.join(f.dir, 'not-a-folder');
   await fs.writeFile(destination, 'existing file'); let requested = false;
-  const manager = new DownloadManager({ directory: destination, resolver: async () => { requested = true; return f.base + '/file'; } });
+  const manager = new DownloadManager({ retryLimit: 0, directory: destination, resolver: async () => { requested = true; return f.base + '/file'; } });
   manager.add([{ url: 'https://filekeeper.net/path/test', filename: 'test.bin', size: f.data.length }]);
   manager.start(manager.tasks.map(t => t.id));
   await settle(manager, () => manager.tasks[0].state === 'failed');
@@ -392,7 +335,7 @@ test('Permission and disk space errors are distinguished from network errors', (
 });
 test('Reset stops active and queued work, persists an empty history, and preserves files and settings', async t => {
   const f = await fixture(t); const stateFile = path.join(f.dir, 'queue.json');
-  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
   manager.configure({ concurrency: 1 });
   manager.add([0,1,2].map(i => ({ url: `https://filekeeper.net/reset${i}/test.bin`, filename: `reset${i}.bin`, size: f.data.length })));
   const [completed, downloading, queued] = manager.tasks;
@@ -410,7 +353,7 @@ test('Reset stops active and queued work, persists an empty history, and preserv
   const partialData = await fs.readFile(part);
   assert.ok(partialData.length > 0); assert.deepEqual(partialData, f.data.subarray(0, partialData.length));
   assert.equal(f.ranges.length, 1); assert.equal(queued.target, '');
-  const restored = new DownloadManager({ directory: 'unused', stateFile });
+  const restored = new DownloadManager({ retryLimit: 0, directory: 'unused', stateFile });
   await restored.load(); assert.deepEqual(restored.tasks, []);
   assert.equal(restored.directory, f.dir); assert.equal(restored.concurrency, 1);
   // The same DLC can be imported again after its previous history has been reset.
@@ -422,7 +365,7 @@ for (const firstMode of ['extract', 'download']) {
   test(`All 15 selected files download across six slots when ${firstMode} then ${secondMode} requests overlap`, async t => {
     const f = await fixture(t); let release; let resolving = 0;
     const gate = new Promise(resolve => { release = resolve; });
-    const manager = new DownloadManager({ directory: f.dir, resolver: async () => { resolving++; await gate; return f.base + '/file'; } });
+    const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => { resolving++; await gate; return f.base + '/file'; } });
     let peakSlots = 0;
     manager.on('change', () => { peakSlots = Math.max(peakSlots, manager.active.size); });
     try {
@@ -440,7 +383,7 @@ for (const firstMode of ['extract', 'download']) {
 }
 test('Download requested at extraction completion is not lost before the slot is released', async t => {
   const f = await fixture(t);
-  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => f.base + '/file' });
   manager.add([{ url: 'https://filekeeper.net/ready-race/test', filename: 'race.bin', size: f.data.length }]);
   let requested = false;
   manager.on('change', () => {
@@ -458,7 +401,7 @@ test('Download requested at extraction completion is not lost before the slot is
 });
 test('Immediate resume after pause is queued until the previous request has stopped', async t => {
   const f = await fixture(t);
-  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => f.base + '/file' });
   manager.add([{ url: 'https://filekeeper.net/pause-race/test', filename: 'resume.bin', size: f.data.length }]);
   const task = manager.tasks[0];
   try {
@@ -471,7 +414,7 @@ test('Immediate resume after pause is queued until the previous request has stop
 });
 test('A failed file releases its slot and the rest of a 21-file queue completes automatically', async t => {
   const f = await fixture(t);
-  const manager = new DownloadManager({ directory: f.dir, resolver: async url => {
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async url => {
     if (url.includes('/broken/')) throw new Error('Test file unavailable');
     return f.base + '/file';
   } });
@@ -489,7 +432,7 @@ test('A failed file releases its slot and the rest of a 21-file queue completes 
 });
 test('A dropped connection resumes only missing bytes after obtaining a fresh direct URL', async t => {
   const f = await fixture(t, { dropFirst: true }); let resolutions = 0;
-  const manager = new DownloadManager({ directory: f.dir, stateFile: path.join(f.dir, 'queue.json'), resolver: async () => `${f.base}/file?token=${++resolutions}` });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile: path.join(f.dir, 'queue.json'), resolver: async () => `${f.base}/file?token=${++resolutions}` });
   manager.add([{ url: 'https://filekeeper.net/resume-drop/test', filename: 'dropped.bin', size: f.data.length }]);
   const task = manager.tasks[0];
   try {
@@ -507,12 +450,12 @@ test('A dropped connection resumes only missing bytes after obtaining a fresh di
 });
 test('Reload restores partial size from disk and uses a strong validator when resuming', async t => {
   const f = await fixture(t); const stateFile = path.join(f.dir, 'queue.json');
-  const original = new DownloadManager({ directory: f.dir, stateFile });
+  const original = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile });
   original.add([{ url: 'https://filekeeper.net/resume-load/test', filename: 'restored.bin', size: 4 }]);
   const file = original.tasks[0]; await original.allocate(file);
   await fs.writeFile(file.target + '.part', 'ab'); file.bytes = 999; file.state = 'downloading'; file.etag = '"v1"';
   await original.save();
-  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => 'https://edge01.fetchio.cc/d/new-token/restored.bin', fetchImpl: async (_url, options) => {
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, resolver: async () => 'https://edge01.fetchio.cc/d/new-token/restored.bin', fetchImpl: async (_url, options) => {
     assert.equal(options.headers.Range, 'bytes=2-'); assert.equal(options.headers['If-Range'], '"v1"');
     assert.equal(options.headers['Accept-Encoding'], 'identity');
     return new Response('cd', { status: 206, headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '2', 'Content-Range': 'bytes 2-3/4' } });
@@ -527,7 +470,7 @@ test('Reload restores partial size from disk and uses a strong validator when re
 });
 test('Weak ETags use Last-Modified instead of an invalid If-Range tag', async t => {
   const f = await fixture(t); const modified = 'Mon, 30 Nov 2026 00:00:00 GMT';
-  const manager = new DownloadManager({ directory: f.dir, resolver: async () => 'https://edge01.fetchio.cc/d/test/file.bin', fetchImpl: async (_url, options) => {
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => 'https://edge01.fetchio.cc/d/test/file.bin', fetchImpl: async (_url, options) => {
     assert.equal(options.headers['If-Range'], modified);
     return new Response('cd', { status: 206, headers: { 'Content-Length': '2', 'Content-Range': 'bytes 2-3/4', 'Last-Modified': modified } });
   } });
@@ -542,7 +485,7 @@ test('Weak ETags use Last-Modified instead of an invalid If-Range tag', async t 
 test('Changed validators or invalid response ranges never append to an existing partial', async t => {
   const f = await fixture(t);
   for (const changed of [true, false]) {
-    const manager = new DownloadManager({ directory: f.dir, resolver: async () => 'https://edge01.fetchio.cc/d/test/file.bin', fetchImpl: async () => new Response('cd', { status: 206, headers: { 'Content-Length': '2', 'Content-Range': changed ? 'bytes 2-3/4' : 'bytes 1-2/4', ETag: changed ? '"v2"' : '"v1"' } }) });
+    const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, resolver: async () => 'https://edge01.fetchio.cc/d/test/file.bin', fetchImpl: async () => new Response('cd', { status: 206, headers: { 'Content-Length': '2', 'Content-Range': changed ? 'bytes 2-3/4' : 'bytes 1-2/4', ETag: changed ? '"v2"' : '"v1"' } }) });
     manager.add([{ url: 'https://filekeeper.net/invalid-range/test', filename: `invalid-${changed}.bin`, size: 4 }]);
     const file = manager.tasks[0]; await manager.allocate(file); await fs.writeFile(file.target + '.part', 'ab');
     file.etag = '"v1"'; file.state = 'paused';
@@ -555,7 +498,7 @@ test('Changed validators or invalid response ranges never append to an existing 
 });
 test('Continuous transfer progress still checkpoints resume metadata on disk', async t => {
   const f = await fixture(t, { size: 1048576, delay: 35 }); const stateFile = path.join(f.dir, 'queue.json');
-  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
+  const manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
   manager.add([{ url: 'https://filekeeper.net/checkpoint/test', filename: 'checkpoint.bin', size: f.data.length }]);
   try {
     manager.start(manager.tasks.map(t => t.id));
@@ -567,5 +510,148 @@ test('Continuous transfer progress still checkpoints resume metadata on disk', a
     } while (!saved.bytes && Date.now() < deadline);
     assert.equal(manager.tasks[0].state, 'downloading'); assert.ok(saved.bytes > 0);
     assert.equal(saved.etag, '"fixture-v1"'); assert.equal(saved.total, f.data.length);
+  } finally { await manager.shutdown(); }
+});
+
+
+test('Automatic retry waits without occupying a slot and resumes a dropped transfer with a fresh URL', async t => {
+  const f = await fixture(t, { dropFirst: true }); let resolved = 0;
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 2, retryDelaySeconds: 1, resolver: async () => { resolved++; return f.base + '/file'; } });
+  manager.configure({ concurrency: 1 });
+  manager.add(['first', 'next'].map(name => ({ url: 'https://filekeeper.net/' + name + '/file', filename: name + '.bin', size: f.data.length })));
+  try {
+    const first = manager.tasks[0]; manager.start(manager.tasks.map(t => t.id));
+    await settle(manager, () => first.bytes > 0); f.disconnect();
+    await settle(manager, () => first.state === 'retry_wait');
+    const due = first.nextRetryAt;
+    assert.equal(first.retryCount, 0); assert.ok(first.bytes > 0); assert.ok(first.resumeAvailable);
+    await settle(manager, () => manager.tasks[1].state === 'completed');
+    assert.equal(first.state, 'retry_wait'); assert.equal(manager.active.size, 0);
+    await settle(manager, () => first.state === 'completed');
+    assert.ok(Date.now() >= due); assert.equal(first.retryCount, 1); assert.equal(resolved, 3);
+    assert.ok(f.ranges.some(n => n > 0)); assert.deepEqual(await fs.readFile(first.target), f.data);
+  } finally { await manager.shutdown(); }
+});
+
+test('Automatic retry stops after its limit and a manual download starts a new allowance', async t => {
+  const f = await fixture(t); let attempts = 0;
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 2, retryDelaySeconds: 1, resolver: async () => { attempts++; throw Object.assign(new Error('reset'), { code: 'ECONNRESET' }); } });
+  manager.add([{ url: 'https://filekeeper.net/retrylimit/file', filename: 'limit.bin' }]);
+  try {
+    const task = manager.tasks[0]; manager.start([task.id]);
+    await settle(manager, () => task.state === 'failed' && manager.active.size === 0);
+    assert.equal(attempts, 3); assert.equal(task.retryCount, 2); assert.equal(manager.retryTimers.size, 0); assert.equal(task.nextRetryAt, 0);
+    manager.start([task.id]); await settle(manager, () => task.state === 'retry_wait');
+    assert.equal(task.retryCount, 0); assert.equal(attempts, 4);
+  } finally { await manager.shutdown(); }
+});
+
+test('Pause, removal, reset, shutdown and disabling retries cancel pending automatic downloads', async t => {
+  const f = await fixture(t), cases = [];
+  for (const action of ['pause', 'remove', 'reset', 'shutdown', 'disable']) {
+    let attempts = 0;
+    const manager = new DownloadManager({ directory: f.dir, retryDelaySeconds: 1, resolver: async () => { attempts++; throw Object.assign(new Error('reset'), { code: 'ECONNRESET' }); } });
+    t.after(() => manager.shutdown());
+    manager.add([{ url: 'https://filekeeper.net/cancel/file', filename: action + '.bin' }]);
+    const task = manager.tasks[0]; manager.start([task.id]); await settle(manager, () => task.state === 'retry_wait');
+    if (action === 'pause') manager.pause([task.id]);
+    else if (action === 'remove') await manager.remove([task.id]);
+    else if (action === 'disable') manager.configure({ retryLimit: 0 });
+    else await manager[action]();
+    assert.equal(manager.retryTimers.size, 0); assert.equal(task.nextRetryAt, 0);
+    cases.push(() => { assert.equal(attempts, 1); assert.notEqual(task.state, 'retry_wait'); });
+  }
+  await new Promise(resolve => setTimeout(resolve, 1100)); cases.forEach(check => check());
+});
+
+test('Retry settings persist but a pending retry restores paused after reload', async t => {
+  const f = await fixture(t), stateFile = path.join(f.dir, 'retry-settings.json');
+  const manager = new DownloadManager({ directory: f.dir, stateFile, resolver: async () => { throw Object.assign(new Error('reset'), { code: 'ECONNRESET' }); } });
+  let restored;
+  try {
+    assert.equal(manager.retryLimit, 3); assert.equal(manager.retryDelaySeconds, 30);
+    for (const options of [{ retryLimit: -1 }, { retryLimit: 11 }, { retryLimit: 1.5 }, { retryDelaySeconds: 0 }, { retryDelaySeconds: 3601 }]) assert.throws(() => manager.configure(options));
+    manager.configure({ retryLimit: 4, retryDelaySeconds: 60 });
+    manager.add([{ url: 'https://filekeeper.net/settings/file', filename: 'settings.bin' }]);
+    manager.start(manager.tasks.map(t => t.id)); await settle(manager, () => manager.tasks[0].state === 'retry_wait');
+    await manager.save();
+    restored = new DownloadManager({ directory: f.dir, stateFile }); await restored.load();
+    assert.equal(restored.retryLimit, 4); assert.equal(restored.retryDelaySeconds, 60);
+    assert.equal(restored.tasks[0].state, 'paused'); assert.equal(restored.tasks[0].nextRetryAt, 0); assert.equal(restored.retryTimers.size, 0);
+  } finally { await manager.shutdown(); await restored?.shutdown(); }
+});
+
+test('Permanent errors and extraction-only requests do not automatically retry', async t => {
+  const { isRetryable } = require('../lib/errors.cjs');
+  for (const code of ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET']) assert.equal(isRetryable(new Error('fetch failed', { cause: Object.assign(new Error(code), { code }) })), true);
+  for (const status of [408, 429, 500, 503]) assert.equal(isRetryable(new Error('파일 다운로드 오류 (' + status + ').')), true);
+  const f = await fixture(t);
+  for (const [error, mode] of [[Object.assign(new Error('disk full'), { code: 'ENOSPC' }), 'download'], [new Error('CAPTCHA가 필요합니다.'), 'download'], [new Error('서버 파일의 검증 정보 또는 크기가 변경되어 이어받기를 중단했습니다.'), 'download'], [new Error('파일 다운로드 오류 (404).'), 'download'], [Object.assign(new Error('reset'), { code: 'ECONNRESET' }), 'extract']]) {
+    const manager = new DownloadManager({ directory: f.dir, resolver: async () => { throw error; } });
+    try {
+      manager.add([{ url: 'https://filekeeper.net/permanent/file', filename: 'permanent.bin' }]);
+      manager.start(manager.tasks.map(t => t.id), mode); await settle(manager, () => manager.active.size === 0);
+      assert.equal(manager.tasks[0].state, 'failed'); assert.equal(manager.retryTimers.size, 0);
+    } finally { await manager.shutdown(); }
+  }
+});
+
+
+test('Automatic retry never overwrites a partial when the server refuses Range', async t => {
+  const f = await fixture(t); let attempts = 0;
+  const manager = new DownloadManager({ directory: f.dir, retryDelaySeconds: 1, resolver: async () => 'https://edge01.fetchio.cc/d/fresh-' + ++attempts,
+    fetchImpl: async (_url, options) => {
+      if (attempts === 1) return new Response('ab', { headers: { 'Content-Length': '4', ETag: '"same"' } });
+      assert.equal(options.headers.Range, 'bytes=2-'); assert.equal(options.headers['If-Range'], '"same"');
+      return new Response('abcd', { headers: { 'Content-Length': '4', ETag: '"same"' } });
+    } });
+  try {
+    manager.add([{ url: 'https://filekeeper.net/keep-partial/file', filename: 'keep.bin' }]); const task = manager.tasks[0];
+    manager.start([task.id]); await settle(manager, () => task.state === 'failed' && manager.active.size === 0);
+    assert.equal(attempts, 2); assert.equal(task.retryCount, 1); assert.equal(task.bytes, 2);
+    assert.equal(await fs.readFile(task.target + '.part', 'utf8'), 'ab');
+    assert.match(task.error, /처음부터 다시 받지 않습니다/); assert.equal(manager.retryTimers.size, 0);
+    await assert.rejects(fs.access(task.target));
+  } finally { await manager.shutdown(); }
+});
+
+test('A partial removed while waiting never causes a fresh automatic download', async t => {
+  const f = await fixture(t); let resolutions = 0;
+  const manager = new DownloadManager({ directory: f.dir, retryDelaySeconds: 1, resolver: async () => { resolutions++; return 'https://edge01.fetchio.cc/d/fresh'; }, fetchImpl: async () => new Response('ab', { headers: { 'Content-Length': '4' } }) });
+  try {
+    manager.add([{ url: 'https://filekeeper.net/missing-wait/file', filename: 'missing-wait.bin' }]); const task = manager.tasks[0];
+    manager.start([task.id]); await settle(manager, () => task.state === 'retry_wait');
+    await fs.unlink(task.target + '.part');
+    await settle(manager, () => task.state === 'failed' && manager.active.size === 0);
+    assert.equal(resolutions, 1); assert.equal(manager.retryTimers.size, 0); assert.ok(task.partialMissing);
+    await assert.rejects(fs.access(task.target + '.part')); await assert.rejects(fs.access(task.target));
+  } finally { await manager.shutdown(); }
+});
+
+test('Removing another row does not lose a retry that becomes due during the removal', async t => {
+  const f = await fixture(t); let attempts = 0;
+  const manager = new DownloadManager({ directory: f.dir, retryDelaySeconds: 1, resolver: async () => { attempts++; if (attempts === 1) throw Object.assign(new Error('reset'), { code: 'ECONNRESET' }); return f.base + '/file'; } });
+  try {
+    manager.add(['retry', 'remove'].map(name => ({ url: 'https://filekeeper.net/' + name + '/file', filename: name + '.bin' })));
+    const task = manager.tasks[0]; manager.start([task.id]); await settle(manager, () => task.state === 'retry_wait');
+    const save = manager.save.bind(manager);
+    manager.save = async () => { await new Promise(resolve => setTimeout(resolve, 1200)); await save(); };
+    await manager.remove([manager.tasks[1].id]); manager.save = save;
+    await settle(manager, () => task.state === 'completed'); assert.equal(attempts, 2);
+  } finally { await manager.shutdown(); }
+});
+
+test('Pausing at the moment a transfer completes preserves its completed state and file', async t => {
+  const f = await fixture(t);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file' });
+  let paused = false;
+  manager.on('change', state => {
+    if (!paused && state.tasks[0]?.state === 'completed') { paused = true; manager.pause(manager.tasks.map(t => t.id)); }
+  });
+  try {
+    manager.add([{ url: 'https://filekeeper.net/finish-pause/file', filename: 'finish-pause.bin' }]);
+    manager.start(manager.tasks.map(t => t.id)); await settle(manager, () => manager.active.size === 0);
+    assert.ok(paused); assert.equal(manager.tasks[0].state, 'completed');
+    assert.deepEqual(await fs.readFile(manager.tasks[0].target), f.data);
   } finally { await manager.shutdown(); }
 });

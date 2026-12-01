@@ -1,8 +1,7 @@
-const { app, BrowserWindow, session, ipcMain, dialog, shell, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { decryptDlc, webUrl, filekeeperUrlToFile, sharedUrlToFile, fileIdentity, hostType, resolveFilekeeper } = require('./lib/links.cjs');
-const { createDatanodesResolver } = require('./lib/datanodes.cjs');
+const { decryptDlc, webUrl, filekeeperUrlToFile, sharedUrlToFile, fileIdentity } = require('./lib/links.cjs');
 const { DownloadManager } = require('./lib/downloads.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
@@ -22,8 +21,6 @@ function handle(name, fn) {
 }
 app.whenReady().then(async () => {
   manager = new DownloadManager({ directory: path.join(app.getPath('downloads'), 'DLC Downloader'), stateFile: path.join(app.getPath('userData'), 'queue.json') });
-  const resolveDatanodes = createDatanodesResolver({ BrowserWindow, session, parent: () => win });
-  manager.resolver = (url, options) => hostType(url) === 'datanodes' ? resolveDatanodes(url, options) : resolveFilekeeper(url, options);
   await manager.load();
   win = new BrowserWindow({ width: 1260, height: 840, minWidth: 960, minHeight: 650, title: 'DLC Downloader', icon: path.join(__dirname, 'assets', 'icon.png'), backgroundColor: '#f4f6fa', show: !smoke, webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   win.removeMenu();
@@ -77,6 +74,9 @@ app.whenReady().then(async () => {
     }
     return manager.snapshot();
   });
+  handle('retry-settings', (retryLimit, retryDelaySeconds) => {
+    manager.configure({ retryLimit, retryDelaySeconds }); return manager.snapshot();
+  });
   handle('concurrency', count => { manager.configure({ concurrency: count }); });
   handle('start', (ids, mode) => {
     if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string') || !['download','extract'].includes(mode)) throw new Error('올바르지 않은 작업 요청입니다.');
@@ -126,7 +126,7 @@ app.whenReady().then(async () => {
   handle('export-diagnostics', async () => {
     const result = await dialog.showSaveDialog(win, { title: '진단 정보 저장', defaultPath: 'DLC-diagnostics.json', filters: [{ name: '진단 JSON', extensions: ['json'] }] });
     if (result.canceled) return;
-    const report = { version: app.getVersion(), platform: process.platform, arch: process.arch, runtime: { electron: process.versions.electron, node: process.versions.node }, generatedAt: new Date().toISOString(), concurrency: manager.concurrency, active: manager.active.size, tasks: manager.tasks.map(({ filename, url, size, state, mode, stage, error, failedAt, bytes, total }) => ({ filename, host: webUrl(url).hostname, size, state, mode, stage, error, failedAt, bytes, total })) };
+    const report = { version: app.getVersion(), platform: process.platform, arch: process.arch, runtime: { electron: process.versions.electron, node: process.versions.node }, generatedAt: new Date().toISOString(), concurrency: manager.concurrency, retryLimit: manager.retryLimit, retryDelaySeconds: manager.retryDelaySeconds, active: manager.active.size, tasks: manager.tasks.map(({ filename, url, size, state, mode, stage, error, failedAt, bytes, total, retryCount, nextRetryAt }) => ({ filename, host: webUrl(url).hostname, size, state, mode, stage, error, failedAt, bytes, total, retryCount, nextRetryAt })) };
     await fs.writeFile(result.filePath, JSON.stringify(report, null, 2), 'utf8');
   });
   handle('open-original', async id => {
@@ -171,12 +171,8 @@ app.whenReady().then(async () => {
         return { rows: document.getElementById('files').children.length, duplicate: duplicate.value.added, invalidRejected: !invalid.ok };
       })()`);
       if (urlAdded.rows !== 1 || urlAdded.duplicate !== 0 || !urlAdded.invalidRejected) throw new Error('Standalone URL input validation or deduplication failed');
-      const datanodesAdded = await win.webContents.executeJavaScript(`(async () => {
-        document.getElementById('url-input').value = 'https://datanodes.to/abc123def456'; await addUrl(false);
-        const duplicate = await window.downloader.call('add-url', 'https://www.datanodes.to/abc123def456/Example.zip', false);
-        return { rows: document.getElementById('files').children.length, duplicate: duplicate.value.added };
-      })()`);
-      if (datanodesAdded.rows !== 2 || datanodesAdded.duplicate !== 0) throw new Error('Datanodes URL input or host-specific deduplication failed');
+      const rejectedHost = await win.webContents.executeJavaScript(`window.downloader.call('add-url', 'https://datanodes.to/abc123def456', true)`);
+      if (rejectedHost.ok || manager.tasks.length !== 1) throw new Error('Unsupported host was accepted');
       await manager.reset();
       const originalResolver = manager.resolver, originalFetch = manager.fetchImpl, originalDirectory = manager.directory;
       try {
@@ -207,38 +203,23 @@ app.whenReady().then(async () => {
         while (manager.active.size && Date.now() - resumed < 5000) await new Promise(resolve => setTimeout(resolve, 20));
         if (partial.state !== 'completed' || await fs.readFile(partial.target, 'utf8') !== 'test') throw new Error('Resume IPC did not complete partial file');
         await manager.reset();
-        // Exercise real Electron download capture and session.fetch with an isolated local fixture.
-        const fixtureSessions = [];
-        class FixtureBrowser extends BrowserWindow {
-          constructor(options) { super({ ...options, show: false }); }
-          async loadURL(url) {
-            await super.loadURL(url);
-            await this.webContents.executeJavaScript(`document.querySelector('a').click()`);
-          }
-        }
-        manager.resolver = createDatanodesResolver({ BrowserWindow: FixtureBrowser, session: { fromPartition: partition => {
-          const isolated = session.fromPartition(partition); fixtureSessions.push(isolated);
-          isolated.protocol.handle('https', request => request.url.includes('/d/smoke')
-            ? new Response('test', { headers: { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="Datanodes-smoke.bin"', 'Content-Length': '4' } })
-            : new Response('<a href="https://s1.datanodes.to/d/smoke">Download</a>', { headers: { 'Content-Type': 'text/html' } }));
-          return isolated;
-        } } });
-        manager.fetchImpl = async () => { throw new Error('Datanodes must reuse its authenticated session'); };
-        await win.webContents.executeJavaScript(`(async () => { document.getElementById('url-input').value = 'https://datanodes.to/abc123def456'; await addUrl(true); })()`);
-        const captured = Date.now();
-        while (manager.active.size && Date.now() - captured < 10000) await new Promise(resolve => setTimeout(resolve, 20));
-        if (manager.tasks[0]?.state !== 'completed' || manager.tasks[0]?.filename !== 'Datanodes-smoke.bin' || await fs.readFile(manager.tasks[0].target, 'utf8') !== 'test') throw new Error('Datanodes native capture/download failed: ' + manager.tasks[0]?.error);
-        for (const isolated of fixtureSessions) isolated.protocol.unhandle('https');
-        await manager.reset();
       } finally { manager.resolver = originalResolver; manager.fetchImpl = originalFetch; manager.directory = originalDirectory; }
+      const retrySettings = await win.webContents.executeJavaScript(`window.downloader.call('retry-settings', 2, 15).then(result => { if (result.ok) render(result.value); return result; })`);
+      if (!retrySettings.ok || manager.retryLimit !== 2 || manager.retryDelaySeconds !== 15) throw new Error('Retry settings IPC failed');
+      const invalidRetry = await win.webContents.executeJavaScript(`window.downloader.call('retry-settings', 11, 0)`);
+      if (invalidRetry.ok || manager.retryLimit !== 2) throw new Error('Invalid retry settings were accepted');
+      manager.configure({ retryLimit: 3, retryDelaySeconds: 30 });
       const samples = Array.from({ length: 7 }, (_, i) => ({ url: `https://filekeeper.net/smoke${i}/example.part${i + 1}.zip`, filename: `Example Archive.part${String(i + 1).padStart(2, '0')}.zip`, size: 2147483648 }));
       manager.add(samples);
       manager.tasks[0].state = 'completed'; manager.tasks[0].bytes = samples[0].size;
       manager.tasks[1].state = 'paused'; manager.tasks[1].bytes = 825000000;
+      manager.tasks[3].state = 'retry_wait'; manager.tasks[3].nextRetryAt = Date.now() + 30000; manager.tasks[3].retryCount = 1;
       manager.tasks[2].state = 'failed'; manager.tasks[2].error = '테스트 서버 연결이 종료되었습니다. 다시 시도해 주세요.';
       await win.webContents.executeJavaScript(`window.downloader.call('state').then(result => { render(result.value); document.getElementById('select-all').click(); })`);
       const checked = await win.webContents.executeJavaScript(`document.getElementById('selected-count').textContent`);
+      if (!await win.webContents.executeJavaScript(`document.body.textContent.includes('자동 재시도 대기') && document.querySelector('[data-retry-at]').textContent.includes('2/3회')`)) throw new Error('Retry countdown UI did not render');
       if (checked !== '7개 선택') throw new Error('Queue selection rendering failed');
+      await win.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
       await fs.writeFile(path.join(smokeDirectory, 'queue.png'), (await win.webContents.capturePage()).toPNG());
       const originalDialog = dialog.showMessageBox;
       try {
@@ -257,7 +238,7 @@ app.whenReady().then(async () => {
         const removed = await win.webContents.executeJavaScript(`window.downloader.call('remove', [...selected]).then(result => { if (result.ok) render(result.value.state); return result; })`);
         if (!removed.ok || removed.value.removed !== 2 || removed.value.preservedCompleted !== 1 || manager.tasks.length) throw new Error('Selected removal IPC failed');
       } finally { dialog.showMessageBox = originalDialog; }
-      console.log('SMOKE_OK: standalone URLs, Datanodes native capture/session download, partial-file resume UI/IPC, queue selection, removal and reset');
+      console.log('SMOKE_OK: standalone URLs, unsupported host rejection, retry settings/countdown, partial-file resume UI/IPC, queue selection, removal and reset');
       await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
     } catch (e) { console.error(e); app.exit(1); }
   }

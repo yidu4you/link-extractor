@@ -1,6 +1,6 @@
 const $ = id => document.getElementById(id);
 let state = { tasks: [] }, selected = new Set(), noticeTimer, importingDlc = false, addingUrl = false, resetPending = false, removePending = false;
-const labels = { pending: '대기', queued: '대기열', resolving: '주소 추출 중', ready: '주소 준비됨', downloading: '다운로드 중', completed: '완료', paused: '일시정지', failed: '실패 · 오류 보기', unsupported: '미지원 호스트' };
+const labels = { pending: '대기', queued: '대기열', retry_wait: '자동 재시도 대기', resolving: '주소 추출 중', ready: '주소 준비됨', downloading: '다운로드 중', completed: '완료', paused: '일시정지', failed: '실패 · 오류 보기', unsupported: '미지원 호스트' };
 function bytes(n) { if (!n) return '0 B'; const units = ['B','KiB','MiB','GiB','TiB']; const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 4); return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`; }
 function notice(message) { $('notice').textContent = message; $('notice').classList.add('show'); clearTimeout(noticeTimer); noticeTimer = setTimeout(() => $('notice').classList.remove('show'), 7000); }
 async function call(method, ...args) { const result = await window.downloader.call(method, ...args); if (!result.ok) throw new Error(result.error); return result.value; }
@@ -19,7 +19,7 @@ function availability() {
   $('reset').disabled = resetBusy || adding;
   $('import').disabled = $('empty-import').disabled = adding || resetBusy;
   for (const id of ['url-input', 'url-add', 'url-download']) $(id).disabled = adding || resetBusy;
-  for (const id of ['start', 'extract', 'clear', 'directory', 'concurrency']) $(id).disabled = resetBusy;
+  for (const id of ['start', 'extract', 'clear', 'directory', 'concurrency', 'retry-limit', 'retry-delay']) $(id).disabled = resetBusy;
   $('resume').disabled = resetBusy || !state.tasks.some(t => selected.has(t.id) && ['paused','failed'].includes(t.state) && t.resumeAvailable);
   $('remove').disabled = resetBusy || adding || !state.tasks.some(t => selected.has(t.id));
 }
@@ -34,12 +34,15 @@ function render(next) {
   $('directory-value').textContent = state.directory;
   $('directory').title = state.directory;
   if (document.activeElement !== $('concurrency')) $('concurrency').value = state.concurrency;
+  if (document.activeElement !== $('retry-limit')) $('retry-limit').value = state.retryLimit;
+  if (document.activeElement !== $('retry-delay')) $('retry-delay').value = state.retryDelaySeconds;
   $('empty').hidden = state.tasks.length > 0;
+  const waitingRetries = state.tasks.filter(t => t.state === 'retry_wait').length;
   const waitingDownloads = state.tasks.filter(t => t.state === 'queued' && t.mode === 'download').length;
   const waitingExtracts = state.tasks.filter(t => t.state === 'queued' && t.mode === 'extract').length;
   const available = state.tasks.filter(t => ['pending','ready','paused'].includes(t.state)).length;
   $('queue-status').textContent = state.resetting ? (state.mutation === 'directory' ? '저장 위치 변경 중 · 부분 파일 복사 중…' : state.mutation === 'remove' ? '선택 항목 삭제 중…' : '목록 초기화 중…')
-    : state.active || waitingDownloads || waitingExtracts ? `${state.active}개 실행 중 · 다운로드 대기 ${waitingDownloads}개 · 주소 추출 대기 ${waitingExtracts}개`
+    : state.active || waitingDownloads || waitingExtracts || waitingRetries ? `${state.active}개 실행 중 · 다운로드 대기 ${waitingDownloads}개 · 주소 추출 대기 ${waitingExtracts}개 · 자동 재시도 대기 ${waitingRetries}개`
     : available ? `${available}개 대기 · 선택 후 다운로드 버튼을 눌러 시작하세요`
     : `${state.tasks.length}개 파일 · 실행 중인 작업 없음`;
   const fragment = document.createDocumentFragment();
@@ -62,14 +65,20 @@ function render(next) {
     const status = cell(row, ''); const badge = document.createElement(t.error ? 'button' : 'span'); badge.className = `badge ${t.state}`; badge.textContent = t.state === 'queued' ? (t.mode === 'download' ? '다운로드 대기' : '주소 추출 대기') : labels[t.state] || t.state; badge.title = t.error || t.stage || '';
     if (t.error) badge.addEventListener('click', () => call('show-error', t.id).catch(e => notice(e.message)));
     status.append(badge);
-    if (t.state === 'resolving' && new URL(t.url).hostname.endsWith('datanodes.to')) {
-      const hint = document.createElement('div'); hint.className = 'resume-info'; hint.textContent = t.stage || 'Datanodes 인증 창 대기'; status.append(hint);
+    if (t.state === 'retry_wait') {
+      const info = document.createElement('span'); info.className = 'retry-status'; info.dataset.retryAt = t.nextRetryAt; info.dataset.retryCount = (t.retryCount || 0) + 1; status.append(info);
+    } else if (t.retryCount) {
+      const info = document.createElement('span'); info.className = 'retry-status'; info.textContent = '자동 재시도 ' + t.retryCount + '회 실행'; status.append(info);
     }
     const link = cell(row, ''); const open = document.createElement('button'); open.className = 'original'; open.textContent = '↗'; open.title = '브라우저에서 원본 페이지 열기'; open.addEventListener('click', () => call('open-original', t.id).catch(e => notice(e.message))); link.append(open);
     fragment.append(row);
   }
-  $('files').replaceChildren(fragment); selectionInfo(); availability();
+  $('files').replaceChildren(fragment); updateRetryCountdowns(); selectionInfo(); availability();
 }
+function updateRetryCountdowns() {
+  for (const info of document.querySelectorAll('[data-retry-at]')) info.textContent = Math.max(0, Math.ceil((Number(info.dataset.retryAt) - Date.now()) / 1000)) + '초 후 · ' + info.dataset.retryCount + '/' + state.retryLimit + '회';
+}
+setInterval(updateRetryCountdowns, 1000);
 async function importDlc() {
   importingDlc = true; availability(); $('import').textContent = 'DLC 복호화 중…';
   try { const result = await call('import-dlc'); if (!result.canceled) { const next = await call('state'); for (const t of next.tasks) if (t.state === 'pending') selected.add(t.id); render(next); notice(`${result.added}개 파일을 가져왔습니다.`); } }
@@ -122,6 +131,10 @@ action('open-folder', () => call('open-directory'));
 action('licenses', () => call('open-licenses'));
 action('diagnostics', () => call('export-diagnostics'));
 $('concurrency').addEventListener('change', async () => { try { await call('concurrency', Number($('concurrency').value)); } catch (e) { notice(e.message); $('concurrency').value = state.concurrency; } });
+for (const id of ['retry-limit', 'retry-delay']) $(id).addEventListener('change', async () => {
+  try { render(await call('retry-settings', Number($('retry-limit').value), Number($('retry-delay').value))); }
+  catch (e) { notice(e.message); $('retry-limit').value = state.retryLimit; $('retry-delay').value = state.retryDelaySeconds; }
+});
 $('select-all').addEventListener('change', () => { for (const t of state.tasks) { if ($('select-all').checked) selected.add(t.id); else selected.delete(t.id); } render(state); });
 window.downloader.onState(render); window.downloader.onError(notice);
 window.appReady = call('state').then(next => { for (const t of next.tasks) if (!['completed','unsupported'].includes(t.state)) selected.add(t.id); render(next); if (next.warning) notice(next.warning); }).catch(e => { notice(e.message); throw e; });
