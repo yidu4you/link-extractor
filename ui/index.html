@@ -13,10 +13,10 @@
     <div class="brand"><img class="app-icon" src="../assets/icon.svg" alt=""><span>LINK<br><b>EXTRACTOR</b></span></div>
     <div class="workspace-label">WORKSPACE</div>
     <button class="nav active">↙ <span>다운로드 큐</span><span id="nav-count">0</span></button>
-    <div class="sidebar-bottom"><span class="status-dot"></span> Filekeeper 지원<br><small>DLC Downloader · v0.0.1</small></div>
+    <div class="sidebar-bottom"><span class="status-dot"></span> Filekeeper 지원<br><small>DLC Downloader · v0.0.2</small></div>
   </aside>
   <main>
-    <header><div class="eyebrow">YOUR FILES, IN ONE PLACE</div><h1>DLC Downloader</h1><p>DLC 또는 Filekeeper URL로 파일을 가져오세요.</p><button id="import" class="primary">＋ DLC 가져오기</button></header>
+    <header><div><h1>DLC Downloader</h1><p>DLC · TXT 목록 · Filekeeper 공유 URL</p></div><div class="import-actions"><button id="import-txt">TXT 가져오기</button><button id="import" class="primary">＋ DLC 가져오기</button></div></header>
     <section class="summary" aria-label="다운로드 요약">
       <div><span>전체 파일</span><strong id="total">0 <small>개</small></strong></div>
       <div><span>다운로드 중</span><strong id="running">0 <small>개</small></strong></div>
@@ -30,16 +30,14 @@
     </form>
     <section class="settings">
       <div class="folder"><span class="setting-label">저장 위치</span><button id="directory" title="저장 폴더 변경"><span id="directory-value">불러오는 중…</span><span>변경 ↗</span></button></div>
-      <label class="parallel">동시 다운로드 <input id="concurrency" type="number" min="1" max="6" value="6" aria-label="동시 다운로드 개수"><span>개</span></label>
-    </section>
-    <section class="settings retry-settings" aria-label="자동 재시도 설정">
-      <label class="parallel">실패 시 자동 재시도 <input id="retry-limit" type="number" min="0" max="10" value="3" aria-label="자동 재시도 횟수"><span>회 · 0이면 끔</span></label>
-      <label class="parallel">재시도 간격 <input id="retry-delay" type="number" min="1" max="3600" value="30" aria-label="재시도 간격 초"><span>초</span></label>
+      <label class="parallel">동시 <input id="concurrency" type="number" min="1" max="6" value="6" aria-label="동시 다운로드 개수"><span>개</span></label>
+      <label class="parallel">자동 재시도 <input id="retry-limit" type="number" min="0" max="10" value="3" aria-label="자동 재시도 횟수"><span title="0회로 설정하면 자동 재시도를 끕니다">회 (0=끔)</span></label>
+      <label class="parallel">간격 <input id="retry-delay" type="number" min="1" max="3600" value="30" aria-label="재시도 간격 초"><span>초</span></label>
     </section>
     <section class="queue">
       <div class="toolbar"><div class="queue-heading">다운로드 목록 <span id="selected-count">0개 선택</span></div><div class="actions"><button id="extract">주소만 추출</button><button id="start" class="primary">▶ 다운로드</button><button id="pause">Ⅱ 일시정지</button><button id="resume" title="선택한 부분 파일과 남은 대기 항목 이어받기">↻ 이어받기</button><button id="export">내보내기 ↗</button><button id="remove" title="완료 파일은 보존하고 미완료 부분 파일은 삭제">선택 삭제</button><button id="clear" title="완료 항목 지우기">완료 지우기</button></div></div>
       <div class="table-wrap"><table><thead><tr><th class="check"><input id="select-all" type="checkbox" aria-label="전체 선택"></th><th>파일명</th><th class="size-col">크기</th><th class="progress-col">진행률</th><th class="state-col">상태</th><th class="link-col">원본</th></tr></thead><tbody id="files"></tbody></table>
-      <div id="empty"><span class="empty-icon">↧</span><h2>DLC 파일 또는 파일 공유 URL을 추가하세요</h2><p>Filekeeper 링크를 넣거나 DLC 파일을 가져올 수 있습니다.</p><button id="empty-import">DLC 파일 선택 →</button></div></div>
+      <div id="empty"><span class="empty-icon">↧</span><h2>DLC · TXT · 공유 URL을 추가하세요</h2><p>TXT의 URL 목록을 한 번에 가져오거나 Filekeeper 링크를 입력하세요.</p><button id="empty-import">DLC 파일 선택 →</button></div></div>
       <footer><span id="queue-status">준비됨</span><div class="footer-actions"><button id="reset" title="이전 DLC 목록과 다운로드 기록 비우기">목록 초기화</button><button id="diagnostics">진단 정보 저장</button><button id="licenses">라이선스</button><button id="open-folder">저장 폴더 열기 ↗</button></div></footer>
     </section>
     <p class="footnote">중단된 항목을 선택하고 이어받기를 누르세요. 앱을 다시 실행해도 저장된 .part 파일에서 재개합니다. 직접 주소는 새로 발급됩니다.</p>

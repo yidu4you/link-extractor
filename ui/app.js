@@ -17,7 +17,7 @@ function availability() {
   const resetBusy = resetPending || removePending || state.resetting;
   const adding = importingDlc || addingUrl;
   $('reset').disabled = resetBusy || adding;
-  $('import').disabled = $('empty-import').disabled = adding || resetBusy;
+  $('import').disabled = $('import-txt').disabled = $('empty-import').disabled = adding || resetBusy;
   for (const id of ['url-input', 'url-add', 'url-download']) $(id).disabled = adding || resetBusy;
   for (const id of ['start', 'extract', 'clear', 'directory', 'concurrency', 'retry-limit', 'retry-delay']) $(id).disabled = resetBusy;
   $('resume').disabled = resetBusy || !state.tasks.some(t => selected.has(t.id) && ['paused','failed'].includes(t.state) && t.resumeAvailable);
@@ -84,6 +84,19 @@ async function importDlc() {
   try { const result = await call('import-dlc'); if (!result.canceled) { const next = await call('state'); for (const t of next.tasks) if (t.state === 'pending') selected.add(t.id); render(next); notice(`${result.added}개 파일을 가져왔습니다.`); } }
   finally { importingDlc = false; availability(); $('import').textContent = '＋ DLC 가져오기'; }
 }
+async function importTxt() {
+  if (importingDlc || addingUrl || resetPending || removePending || state.resetting) return;
+  importingDlc = true; availability(); $('import-txt').textContent = 'TXT 읽는 중…';
+  try {
+    const result = await call('import-txt');
+    if (!result.canceled) {
+      for (const id of result.ids) selected.add(id);
+      render(result.state);
+      const skipped = ['중복 ' + result.duplicates + '개', '미지원 ' + result.unsupported + '개', '잘못된 URL ' + result.invalid + '개'];
+      notice(result.added + '개 추가 · ' + skipped.join(' · ') + ' 제외. 선택한 항목을 다운로드할 수 있습니다.');
+    }
+  } finally { importingDlc = false; availability(); $('import-txt').textContent = 'TXT 가져오기'; }
+}
 async function resetQueue() {
   resetPending = true; availability();
   try {
@@ -115,6 +128,7 @@ async function addUrl(startDownload) {
   } finally { addingUrl = false; availability(); $('url-input').focus(); }
 }
 function chosen() { const ids = [...selected].filter(id => state.tasks.some(t => t.id === id && !['completed','unsupported'].includes(t.state))); if (!ids.length) throw new Error('처리할 파일을 선택해 주세요.'); return ids; }
+action('import-txt', importTxt);
 action('import', importDlc); action('empty-import', importDlc);
 $('url-form').addEventListener('submit', event => { event.preventDefault(); addUrl(false).catch(e => notice(e.message)); });
 action('url-download', () => addUrl(true));

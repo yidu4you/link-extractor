@@ -655,3 +655,50 @@ test('Pausing at the moment a transfer completes preserves its completed state a
     assert.deepEqual(await fs.readFile(manager.tasks[0].target), f.data);
   } finally { await manager.shutdown(); }
 });
+
+test('TXT URL lists accept line breaks, whitespace, adjacent schemes, wrappers and duplicate variants', () => {
+  const { parseUrlList } = require('../lib/url-list.cjs');
+  const parsed = parseUrlList('파일 목록\r\nhttps://filekeeper.net/abc123def456/one.zip\r\nhttps://filekeeper.net/def123abc456https://filekeeper.net/ghi123abc456\tHTTP://WWW.FILEKEEPER.NET/abc123def456/renamed.zip\n<https://filekeeper.net/jkl123abc456>');
+  assert.equal(parsed.files.length, 4); assert.equal(parsed.duplicates, 1); assert.equal(parsed.found, 5);
+  assert.equal(parsed.files[0].filename, 'one.zip'); assert.equal(parsed.files[1].inferFilename, true);
+  assert.equal(parsed.invalid, 0); assert.equal(parsed.unsupported, 0);
+  assert.ok(parsed.files.every(f => f.url.startsWith('https://filekeeper.net/')));
+});
+
+test('TXT importer excludes malformed, credentialed, folder and unsupported host URLs without enabling Datanodes', () => {
+  const { parseUrlList } = require('../lib/url-list.cjs');
+  const result = parseUrlList('https://datanodes.to/abc123def456 https://filekeeper.net.evil.example/abc123def456 https://user:pass@filekeeper.net/abc123def456 https://filekeeper.net/download https://filekeeper.net/abc123def456/folder https://filekeeper.net:8443/abc123def456 https://filekeeper.net/abc123def456/bad%ZZ.zip https://');
+  assert.equal(result.files.length, 0); assert.equal(result.unsupported, 2); assert.equal(result.invalid, 6);
+  assert.equal(parseUrlList('일반 설명만 있는 파일').found, 0);
+  assert.throws(() => parseUrlList(null));
+  assert.throws(() => parseUrlList('https://filekeeper.net/abc123def456\n'.repeat(10001)), /10,000/);
+  assert.throws(() => parseUrlList('a'.repeat(16 * 1024 * 1024 + 1)), /16 MB/);
+});
+
+test('TXT decoding supports UTF-8 BOM and UTF-16 LE/BE BOM and rejects binary or broken text', () => {
+  const { decodeUrlText } = require('../lib/url-list.cjs');
+  const text = 'https://filekeeper.net/abc123def456/한글.zip';
+  const le = Buffer.from(text, 'utf16le'), be = Buffer.from(le); be.swap16();
+  for (const buffer of [Buffer.from(text), Buffer.concat([Buffer.from([0xef,0xbb,0xbf]), Buffer.from(text)]), Buffer.concat([Buffer.from([0xff,0xfe]), le]), Buffer.concat([Buffer.from([0xfe,0xff]), be])]) assert.equal(decodeUrlText(buffer), text);
+  assert.throws(() => decodeUrlText(Buffer.from([0xc3, 0x28])), /UTF-8/);
+  assert.throws(() => decodeUrlText(Buffer.from([0x00, 0x61])), /UTF-8/);
+});
+
+test('Multiple TXT files deduplicate with each other and existing DLC entries before joining the normal queue', async t => {
+  const { readUrlListFiles } = require('../lib/url-list.cjs');
+  const f = await fixture(t), a = path.join(f.dir, 'a.txt'), b = path.join(f.dir, 'b.txt');
+  await fs.writeFile(a, 'https://filekeeper.net/abc123def456/one.zip\nhttps://filekeeper.net/def123abc456/two.zip');
+  await fs.writeFile(b, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('https://filekeeper.net/abc123def456/renamed.ziphttps://filekeeper.net/ghi123abc456/three.zip', 'utf16le')]));
+  const result = await readUrlListFiles([a, b]); assert.equal(result.files.length, 3); assert.equal(result.duplicates, 1);
+  const manager = new DownloadManager({ directory: f.dir, resolver: async () => f.base + '/file' });
+  try {
+    manager.add([{ url: 'https://filekeeper.net/abc123def456/old.zip', filename: 'old.zip' }]);
+    assert.equal(manager.add(result.files), 2); assert.equal(manager.tasks.length, 3);
+    manager.start(manager.tasks.map(task => task.id)); await settle(manager, () => manager.active.size === 0);
+    assert.ok(manager.tasks.every(task => task.state === 'completed'));
+    for (const task of manager.tasks) assert.deepEqual(await fs.readFile(task.target), f.data);
+    await fs.writeFile(b, Buffer.from([0xff,0xfe,0x01]));
+    await assert.rejects(readUrlListFiles([a,b]), /UTF-8/);
+    await assert.rejects(readUrlListFiles([path.join(f.dir, 'missing.txt')]), { code: 'ENOENT' });
+  } finally { await manager.shutdown(); }
+});

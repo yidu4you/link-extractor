@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('elect
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { decryptDlc, webUrl, filekeeperUrlToFile, sharedUrlToFile, fileIdentity } = require('./lib/links.cjs');
+const { readUrlListFiles } = require('./lib/url-list.cjs');
 const { DownloadManager } = require('./lib/downloads.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
@@ -39,8 +40,22 @@ app.whenReady().then(async () => {
     if (startDownload && task.state !== 'completed') manager.start([task.id], 'download');
     return { added, id: task.id, state: manager.snapshot() };
   });
+  handle('import-txt', async () => {
+    if (importing) throw new Error('다른 파일을 읽고 있습니다.');
+    manager.assertNotResetting(); importing = true;
+    try {
+      const choice = await dialog.showOpenDialog(win, { title: 'URL 목록 TXT 가져오기', filters: [{ name: 'URL 목록 텍스트', extensions: ['txt'] }], properties: ['openFile', 'multiSelections'] });
+      if (choice.canceled) return { added: 0, canceled: true };
+      const parsed = await readUrlListFiles(choice.filePaths);
+      if (!parsed.files.length) throw new Error('TXT에서 지원하는 Filekeeper 공유 URL을 찾지 못했습니다. 미지원 ' + parsed.unsupported + '개, 잘못된 URL ' + parsed.invalid + '개.');
+      const added = manager.add(parsed.files);
+      const identities = new Set(parsed.files.map(file => fileIdentity(file.url)));
+      const ids = manager.tasks.filter(task => identities.has(fileIdentity(task.url)) && !['completed','unsupported'].includes(task.state)).map(task => task.id);
+      return { added, ids, duplicates: parsed.duplicates + parsed.files.length - added, unsupported: parsed.unsupported, invalid: parsed.invalid, state: manager.snapshot() };
+    } finally { importing = false; }
+  });
   handle('import-dlc', async () => {
-    if (importing) throw new Error('다른 DLC 파일을 읽고 있습니다.');
+    if (importing) throw new Error('다른 파일을 읽고 있습니다.');
     manager.assertNotResetting();
     importing = true;
     try {
@@ -55,7 +70,7 @@ app.whenReady().then(async () => {
     } finally { importing = false; }
   });
   handle('choose-directory', async () => {
-    if (importing) throw new Error('DLC 가져오기가 끝난 뒤 저장 폴더를 변경해 주세요.');
+    if (importing) throw new Error('파일 가져오기가 끝난 뒤 저장 폴더를 변경해 주세요.');
     manager.assertNotResetting();
     if (manager.active.size || manager.tasks.some(t => t.state === 'queued')) throw new Error('다운로드를 일시정지한 뒤 저장 폴더를 변경해 주세요.');
     const result = await dialog.showOpenDialog(win, { title: '다운로드 저장 폴더', properties: ['openDirectory', 'createDirectory'] });
@@ -90,7 +105,7 @@ app.whenReady().then(async () => {
   handle('clear-completed', () => manager.clearCompleted());
   handle('remove', async ids => {
     if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) throw new Error('올바르지 않은 삭제 요청입니다.');
-    if (importing) throw new Error('DLC 가져오기가 끝난 뒤 항목을 삭제해 주세요.');
+    if (importing) throw new Error('파일 가져오기가 끝난 뒤 항목을 삭제해 주세요.');
     manager.assertNotResetting();
     const selected = manager.tasks.filter(t => ids.includes(t.id));
     if (!selected.length) throw new Error('삭제할 항목을 선택해 주세요.');
@@ -105,7 +120,7 @@ app.whenReady().then(async () => {
     return { canceled: false, ...removed, state: manager.snapshot() };
   });
   handle('reset', async () => {
-    if (importing) throw new Error('DLC 가져오기가 끝난 뒤 목록을 초기화해 주세요.');
+    if (importing) throw new Error('파일 가져오기가 끝난 뒤 목록을 초기화해 주세요.');
     manager.assertNotResetting();
     const result = await dialog.showMessageBox(win, {
       type: 'question', title: '목록 초기화', message: '이전 DLC 목록과 다운로드 기록을 비울까요?',
@@ -174,6 +189,24 @@ app.whenReady().then(async () => {
       const rejectedHost = await win.webContents.executeJavaScript(`window.downloader.call('add-url', 'https://datanodes.to/abc123def456', true)`);
       if (rejectedHost.ok || manager.tasks.length !== 1) throw new Error('Unsupported host was accepted');
       await manager.reset();
+      const originalOpenDialog = dialog.showOpenDialog;
+      try {
+        const txtPath = path.join(smokeDirectory, 'url-list.txt');
+        await fs.writeFile(txtPath, 'https://filekeeper.net/txt123abc456/one.zip\nhttps://filekeeper.net/txt456abc123https://filekeeper.net/txt123abc456/duplicate.zip https://datanodes.to/abc123def456 https://filekeeper.net/download');
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [txtPath] });
+        const imported = await win.webContents.executeJavaScript(`(async () => { await importTxt(); return { count: state.tasks.length, selected: selected.size, notice: document.getElementById('notice').textContent }; })()`);
+        if (imported.count !== 2 || imported.selected !== 2 || !imported.notice.includes('중복 1개') || !imported.notice.includes('미지원 1개') || !imported.notice.includes('잘못된 URL 1개')) throw new Error('TXT import IPC/selection/report failed');
+        const duplicateTxt = await win.webContents.executeJavaScript(`window.downloader.call('import-txt')`);
+        if (!duplicateTxt.ok || duplicateTxt.value.added !== 0 || duplicateTxt.value.duplicates !== 3) throw new Error('TXT import duplicated existing queue entries');
+        dialog.showOpenDialog = async () => ({ canceled: true, filePaths: [] });
+        const canceledTxt = await win.webContents.executeJavaScript(`window.downloader.call('import-txt')`);
+        if (!canceledTxt.value.canceled || manager.tasks.length !== 2) throw new Error('TXT cancel mutated queue');
+        const invalidPath = path.join(smokeDirectory, 'invalid-list.txt'); await fs.writeFile(invalidPath, Buffer.from([0xc3,0x28]));
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [txtPath, invalidPath] });
+        const invalidTxt = await win.webContents.executeJavaScript(`window.downloader.call('import-txt')`);
+        if (invalidTxt.ok || manager.tasks.length !== 2) throw new Error('Broken TXT import mutated the queue');
+        await manager.reset();
+      } finally { dialog.showOpenDialog = originalOpenDialog; }
       const originalResolver = manager.resolver, originalFetch = manager.fetchImpl, originalDirectory = manager.directory;
       try {
         manager.directory = path.join(smokeDirectory, 'url-downloads');
@@ -182,7 +215,7 @@ app.whenReady().then(async () => {
         await win.webContents.executeJavaScript(`(async () => { document.getElementById('url-input').value = 'https://filekeeper.net/def123abc456'; await addUrl(true); })()`);
         const started = Date.now();
         while (manager.active.size && Date.now() - started < 5000) await new Promise(resolve => setTimeout(resolve, 20));
-        if (manager.tasks[0]?.state !== 'completed' || manager.tasks[0]?.filename !== 'Single-file.zip') throw new Error('Standalone URL immediate download failed');
+        if (manager.tasks[0]?.state !== 'completed' || manager.tasks[0]?.filename !== 'Single-file.zip') throw new Error('Standalone URL immediate download failed: ' + JSON.stringify(manager.tasks[0]));
         await manager.reset();
         manager.add([filekeeperUrlToFile('https://filekeeper.net/abc456def123/Resume.zip')]);
         const partial = manager.tasks[0];
@@ -221,6 +254,18 @@ app.whenReady().then(async () => {
       if (checked !== '7개 선택') throw new Error('Queue selection rendering failed');
       await win.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
       await fs.writeFile(path.join(smokeDirectory, 'queue.png'), (await win.webContents.capturePage()).toPNG());
+      const originalSize = win.getContentSize();
+      for (const size of [originalSize, [960, 650]]) {
+        win.setContentSize(...size);
+        const layout = await win.webContents.executeJavaScript(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => {
+          const queue = document.querySelector('.queue').getBoundingClientRect(), table = document.querySelector('.table-wrap').getBoundingClientRect(), footer = document.querySelector('footer').getBoundingClientRect();
+          document.getElementById('notice').classList.remove('show');
+          resolve({ top: queue.top, tableHeight: table.height, bottom: footer.bottom, height: innerHeight, overflow: document.documentElement.scrollWidth > innerWidth });
+        })))`);
+        if (layout.top > 310 || layout.tableHeight < 200 || layout.bottom > layout.height || layout.overflow) throw new Error('Compact layout leaves too little room: ' + JSON.stringify(layout));
+        await fs.writeFile(path.join(smokeDirectory, size[0] === 960 ? 'compact-small.png' : 'compact.png'), (await win.webContents.capturePage()).toPNG());
+      }
+      win.setContentSize(...originalSize);
       const originalDialog = dialog.showMessageBox;
       try {
         dialog.showMessageBox = async () => ({ response: 0 });
@@ -238,7 +283,7 @@ app.whenReady().then(async () => {
         const removed = await win.webContents.executeJavaScript(`window.downloader.call('remove', [...selected]).then(result => { if (result.ok) render(result.value.state); return result; })`);
         if (!removed.ok || removed.value.removed !== 2 || removed.value.preservedCompleted !== 1 || manager.tasks.length) throw new Error('Selected removal IPC failed');
       } finally { dialog.showMessageBox = originalDialog; }
-      console.log('SMOKE_OK: standalone URLs, unsupported host rejection, retry settings/countdown, partial-file resume UI/IPC, queue selection, removal and reset');
+      console.log('SMOKE_OK: TXT import/encodings/deduplication/cancellation, compact default/small layouts, standalone URLs, unsupported host rejection, retry settings/countdown, partial-file resume UI/IPC, queue selection, removal and reset');
       await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
     } catch (e) { console.error(e); app.exit(1); }
   }

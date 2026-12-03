@@ -2,6 +2,16 @@
 
 Windows용 DLC 복호화·직접 다운로드 주소 추출·동시 다운로드 앱입니다.
 
+## TXT URL 목록 가져오기
+
+**TXT 가져오기**에서 URL 목록이 담긴 텍스트 파일을 선택합니다. 여러 파일을 한 번에 선택할 수 있습니다. 추가된 항목은 선택된 상태로 목록에 표시되며 **다운로드**로 시작합니다.
+
+- 줄바꿈·공백으로 구분한 URL과 https://…https://…처럼 연속된 URL을 읽습니다. HTTP 링크도 HTTPS로 정규화합니다.
+- 현재 Filekeeper의 원본 파일 공유 URL만 지원합니다. 같은 파일 코드는 TXT 내부·여러 TXT·기존 DLC/입력 목록에서 중복 추가하지 않습니다.
+- 가져온 개수와 중복·미지원·잘못된 URL의 제외 개수를 안내합니다. 텍스트의 일반 설명은 무시합니다.
+- UTF-8(선택적 BOM), BOM이 있는 UTF-16 LE/BE를 지원합니다. 한 번에 선택한 파일의 합계는 16 MB, URL은 최대 10,000개입니다.
+- TXT를 읽을 때 파일이나 URL 목록을 외부로 전송하지 않으며 DLC 키 서비스도 호출하지 않습니다.
+
 ## Filekeeper 단일 URL로 다운로드
 
 DLC 없이도 앱의 **Filekeeper 단일 URL** 입력란에 파일 공유 링크를 넣을 수 있습니다.
@@ -17,12 +27,12 @@ DLC 없이도 앱의 **Filekeeper 단일 URL** 입력란에 파일 공유 링크
 
 자체 코드·에셋은 [MIT License](LICENSE)로 제공합니다. 사용·수정·재배포 시 해당 저작권 및 허락 고지를 보존하세요. 다운로드 대상 콘텐츠의 권리는 이 소프트웨어 라이선스와 별개입니다. [사용 안내](USAGE_NOTICE.md), [제3자 고지](THIRD_PARTY_NOTICES.txt), [소스 안내](THIRD_PARTY_SOURCES.md), [GitHub 정책 검토](POLICY_REVIEW.md)를 참고하세요. GitHub 또는 호스팅 서비스의 공식·승인 제품을 의미하지 않습니다.
 
-앱 하단 **라이선스**에서 동봉된 고지 폴더를 열 수 있으며, Release의 `Licenses-0.0.1.zip`에서도 원문을 받을 수 있습니다. Electron·Chromium·휴대용 래퍼의 개별 라이선스는 앱의 MIT로 대체되지 않습니다.
+앱 하단 **라이선스**에서 동봉된 고지 폴더를 열 수 있으며, Release의 `Licenses-0.0.2.zip`에서도 원문을 받을 수 있습니다. Electron·Chromium·휴대용 래퍼의 개별 라이선스는 앱의 MIT로 대체되지 않습니다.
 
 ## 사용 방법
 
 1. [Releases](https://github.com/yidu4you/link-extractor/releases)에서 최신 `DLC-Downloader-버전-x64.exe`를 내려받아 실행합니다. 설치가 필요 없는 휴대용 앱입니다.
-2. **DLC 가져오기**에서 `.dlc` 파일을 선택합니다. 여러 파일도 가져올 수 있습니다.
+2. **DLC 가져오기**에서 `.dlc` 파일을, **TXT 가져오기**에서 URL 목록 `.txt` 파일을 선택합니다. 단일 URL도 입력할 수 있습니다.
 3. 저장 폴더와 동시 다운로드 수(1~6)를 지정합니다.
 4. 파일을 선택하고 **다운로드**를 누릅니다. 직접 주소만 필요하면 **주소 추출** 후 **내보내기**를 사용합니다.
 5. **일시정지** 후 중단된 항목을 선택하고 **이어받기**를 누릅니다. 연결이 끊겨 실패한 항목도 저장된 부분 파일이 있으면 이어받을 수 있습니다. 일반 **다운로드** 버튼으로 재시도해도 부분 파일을 자동 확인합니다.
@@ -120,6 +130,7 @@ git push origin v0.0.2
 
 ## 구조
 
+- `lib/url-list.cjs`: TXT 인코딩 감지, URL 목록 분리·검증·중복 제거
 - `lib/links.cjs`: DLC AES 복호화, XML 파싱, Filekeeper 세션 및 직접 주소 추출
 - `lib/downloads.cjs`: 다운로드 슬롯, 진행률, 일시정지, Range 이어받기, 큐 저장
 - `main.cjs`, `preload.cjs`: Electron IPC 및 OS 파일 선택/저장 대화상자
@@ -129,3 +140,5 @@ git push origin v0.0.2
 ## 참고
 
 DLC 처리 순서는 [dlc-decrypter 공개 구현](https://docs.rs/dlc-decrypter/latest/src/dlc_decrypter/lib.rs.html)을 참고했습니다. 호스팅 사이트가 페이지나 다운로드 절차를 변경하면 어댑터 수정이 필요합니다. 사용자 DLC 파일, 실제 파일 링크, 다운로드 파일은 소스 저장소에 포함하지 않습니다.
+
+변경 내역은 [CHANGELOG.md](CHANGELOG.md)를 참고하세요.
