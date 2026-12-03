@@ -702,3 +702,102 @@ test('Multiple TXT files deduplicate with each other and existing DLC entries be
     await assert.rejects(readUrlListFiles([path.join(f.dir, 'missing.txt')]), { code: 'ENOENT' });
   } finally { await manager.shutdown(); }
 });
+
+function ffFixture({ autoCapture = true, foreign = false, captcha = false, fetchImpl, timeoutMs = 1000 } = {}) {
+  const { EventEmitter } = require('node:events');
+  const { createFuckingFastResolver } = require('../lib/fuckingfast.cjs');
+  const windows = [], sessions = [];
+  class Browser extends EventEmitter {
+    constructor(options) {
+      super(); this.options=options; windows.push(this); this.webContents=new EventEmitter();
+      this.webContents.getUserAgent=()=> 'Mozilla/5.0 Chrome/145 Electron/45.5.0 DLCDownloader/0.0.2';
+      this.webContents.setUserAgent=ua=>{this.ua=ua;};
+      this.webContents.setWindowOpenHandler=handler=>{this.popup=handler;};
+      this.webContents.executeJavaScript=async script=>{
+        if(script.includes('.click()')) {
+          this.clicks=(this.clicks||0)+1;
+          if(autoCapture)this.options.webPreferences.session.emit('will-download',{preventDefault(){this.prevented=true;}},{getURL:()=>foreign?'https://evil.example/file':'https://dl.fuckingfast.co/d/token'+windows.length,getFilename:()=> 'Server.bin'},this.webContents);
+        } else return {button:true,captcha};
+      };
+    }
+    async loadURL(url){this.url=url;}
+    isDestroyed(){return !!this.destroyed;}
+    destroy(){this.destroyed=true;this.emit('closed');}
+  }
+  const session={fromPartition:key=>{
+    const s=new EventEmitter();s.key=key;s.setPermissionRequestHandler=fn=>{s.permission=fn;};s.setPermissionCheckHandler=fn=>{s.check=fn;};
+    s.clearStorageData=async()=>{s.cleaned=(s.cleaned||0)+1;};s.clearCache=async()=>{};sessions.push(s);return s;
+  }};
+  return {windows,sessions,resolve:createFuckingFastResolver({BrowserWindow:Browser,session,fetchImpl,timeoutMs,pollMs:5})};
+}
+
+test('FuckingFast shared URLs preserve fragment filenames and deduplicate across TXT and DLC variants',()=>{
+  const { parseUrlList }=require('../lib/url-list.cjs');
+  const file=sharedUrlToFile('fuckingfast.co/abc123def456#A%20B.zip');
+  assert.equal(file.filename,'A B.zip');assert.equal(file.inferFilename,false);assert.equal(file.url,'https://fuckingfast.co/abc123def456');
+  assert.ok(supports(file.url));assert.equal(fileIdentity(file.url),fileIdentity('http://www.fuckingfast.co/abc123def456#Other.zip'));
+  assert.notEqual(fileIdentity(file.url),fileIdentity('https://filekeeper.net/abc123def456'));
+  assert.ok(sharedUrlToFile(file.url).inferFilename);
+  assert.equal(sharedUrlToFile(file.url+'#FuckingFast_abc123def456').inferFilename,false);
+  const parsed=parseUrlList(file.url+'#One.zip'+file.url+'#Two.zip https://filekeeper.net/abc123def456/Other.zip');
+  assert.equal(parsed.files.length,2);assert.equal(parsed.duplicates,1);
+  for(const url of ['https://fuckingfast.co/speedtest','https://fuckingfast.co/abc123def456/extra','https://fuckingfast.co.evil.example/abc123def456','https://user@fuckingfast.co/abc123def456','https://fuckingfast.co/abc123def456#bad%ZZ'])assert.throws(()=>sharedUrlToFile(url));
+});
+
+test('FuckingFast resolves in an invisible sandbox, denies popups, cleans sessions and preserves Range headers',async()=>{
+  let request;
+  const f=ffFixture({fetchImpl:async(url,options)=>{request={url,options};return new Response('cd',{status:206,headers:{'Content-Range':'bytes 2-3/4'}});}});
+  const result=await f.resolve('https://fuckingfast.co/abc123def456#File.zip');
+  assert.equal(f.windows[0].options.show,false);assert.equal(f.windows[0].options.webPreferences.sandbox,true);assert.equal(f.windows[0].options.webPreferences.nodeIntegration,false);
+  assert.equal(f.windows[0].popup().action,'deny');assert.ok(!f.windows[0].ua.includes('Electron'));assert.ok(!f.windows[0].ua.includes('DLCDownloader'));
+  assert.ok(f.windows[0].destroyed);assert.equal(f.sessions[0].cleaned,1);assert.equal(result.filename,'Server.bin');
+  const controller=new AbortController();
+  await result.fetchImpl(result.url,{signal:controller.signal,headers:{Range:'bytes=2-','If-Range':'"v1"'}});
+  assert.equal(request.options.headers.Range,'bytes=2-');assert.equal(request.options.headers['If-Range'],'"v1"');assert.equal(request.options.signal,controller.signal);
+  assert.equal(request.options.headers.Referer,'https://fuckingfast.co/abc123def456');
+  await f.resolve('https://fuckingfast.co/def123abc456');assert.equal(f.sessions.length,1);assert.equal(f.sessions[0].cleaned,2);
+});
+
+test('FuckingFast rejects foreign download origins and unsafe redirected file servers',async()=>{
+  const { isFuckingFastServer }=require('../lib/fuckingfast.cjs');
+  assert.ok(isFuckingFastServer('https://dl.fuckingfast.co/d/token'));
+  for(const url of ['http://dl.fuckingfast.co/file','https://fuckingfast.co.evil.example/file','https://evilfuckingfast.co/file','https://user@dl.fuckingfast.co/file','https://dl.fuckingfast.co:8443/file'])assert.equal(isFuckingFastServer(url),false);
+  await assert.rejects(ffFixture({foreign:true}).resolve('https://fuckingfast.co/abc123def456'),/파일 서버/);
+  const f=ffFixture({fetchImpl:async()=>new Response(null,{status:302,headers:{location:'https://evil.example/file'}})});
+  const result=await f.resolve('https://fuckingfast.co/abc123def456');await assert.rejects(result.fetchImpl(result.url),/파일 서버/);
+});
+
+test('FuckingFast cancellation and timeout close hidden windows and remove download listeners',async()=>{
+  const f=ffFixture({autoCapture:false}),controller=new AbortController();
+  const pending=f.resolve('https://fuckingfast.co/abc123def456',{signal:controller.signal});
+  const rejection=assert.rejects(pending,/abort/i);await new Promise(resolve=>setImmediate(resolve));controller.abort();await rejection;
+  assert.ok(f.windows[0].destroyed);assert.equal(f.sessions[0].listenerCount('will-download'),0);
+  const timed=ffFixture({autoCapture:false,timeoutMs:20});await assert.rejects(timed.resolve('https://fuckingfast.co/abc123def456'),{code:'ETIMEDOUT'});assert.ok(timed.windows[0].destroyed);
+});
+
+test('FuckingFast CAPTCHA detection stops without showing a window or solving the challenge',async()=>{
+  const f=ffFixture({captcha:true});await assert.rejects(f.resolve('https://fuckingfast.co/abc123def456'),/CAPTCHA/);
+  assert.equal(f.windows[0].options.show,false);assert.equal(f.windows[0].clicks,undefined);assert.ok(f.windows[0].destroyed);
+});
+
+test('FuckingFast automatic retry obtains a fresh address and appends only the missing bytes to the same partial',async t=>{
+  const f=await fixture(t);let requests=0;
+  const native=ffFixture({fetchImpl:async(_url,options)=>{
+    if(++requests===1)return new Response('ab',{headers:{'Content-Length':'4',ETag:'"same"'}});
+    assert.equal(options.headers.Range,'bytes=2-');assert.equal(options.headers['If-Range'],'"same"');
+    return new Response('cd',{status:206,headers:{'Content-Length':'2','Content-Range':'bytes 2-3/4',ETag:'"same"'}});
+  }});
+  const manager=new DownloadManager({directory:f.dir,retryDelaySeconds:1,resolver:native.resolve});
+  try{
+    manager.add([sharedUrlToFile('https://fuckingfast.co/abc123def456#Resume.bin')]);const task=manager.tasks[0];manager.start([task.id]);
+    await settle(manager,()=>task.state==='retry_wait');const target=task.target;assert.equal(await fs.readFile(target+'.part','utf8'),'ab');
+    await settle(manager,()=>task.state==='completed');assert.equal(task.target,target);assert.equal(await fs.readFile(target,'utf8'),'abcd');
+    assert.equal(native.windows.length,2);assert.ok(native.windows.every(w=>w.destroyed));assert.equal(task.retryCount,1);
+  }finally{await manager.shutdown();}
+});
+
+test('Previously unsupported FuckingFast DLC entries become pending after reload',async t=>{
+  const f=await fixture(t),stateFile=path.join(f.dir,'ff-queue.json');
+  await fs.writeFile(stateFile,JSON.stringify({tasks:[{id:'old-ff',url:'https://fuckingfast.co/abc123def456',filename:'old.bin',state:'unsupported'}]}));
+  const manager=new DownloadManager({directory:f.dir,stateFile});try{await manager.load();assert.equal(manager.tasks[0].state,'pending');}finally{await manager.shutdown();}
+});

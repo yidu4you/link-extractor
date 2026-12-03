@@ -1,8 +1,9 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, clipboard } = require('electron');
+const { app, BrowserWindow, session, ipcMain, dialog, shell, clipboard } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { decryptDlc, webUrl, filekeeperUrlToFile, sharedUrlToFile, fileIdentity } = require('./lib/links.cjs');
+const { decryptDlc, webUrl, filekeeperUrlToFile, sharedUrlToFile, fileIdentity, hostType, resolveFilekeeper } = require('./lib/links.cjs');
 const { readUrlListFiles } = require('./lib/url-list.cjs');
+const { createFuckingFastResolver } = require('./lib/fuckingfast.cjs');
 const { DownloadManager } = require('./lib/downloads.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
@@ -22,6 +23,8 @@ function handle(name, fn) {
 }
 app.whenReady().then(async () => {
   manager = new DownloadManager({ directory: path.join(app.getPath('downloads'), 'DLC Downloader'), stateFile: path.join(app.getPath('userData'), 'queue.json') });
+  const resolveFuckingFast = createFuckingFastResolver({ BrowserWindow, session });
+  manager.resolver = (url, options) => hostType(url) === 'fuckingfast' ? resolveFuckingFast(url, options) : resolveFilekeeper(url, options);
   await manager.load();
   win = new BrowserWindow({ width: 1260, height: 840, minWidth: 960, minHeight: 650, title: 'DLC Downloader', icon: path.join(__dirname, 'assets', 'icon.png'), backgroundColor: '#f4f6fa', show: !smoke, webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   win.removeMenu();
@@ -47,7 +50,7 @@ app.whenReady().then(async () => {
       const choice = await dialog.showOpenDialog(win, { title: 'URL 목록 TXT 가져오기', filters: [{ name: 'URL 목록 텍스트', extensions: ['txt'] }], properties: ['openFile', 'multiSelections'] });
       if (choice.canceled) return { added: 0, canceled: true };
       const parsed = await readUrlListFiles(choice.filePaths);
-      if (!parsed.files.length) throw new Error('TXT에서 지원하는 Filekeeper 공유 URL을 찾지 못했습니다. 미지원 ' + parsed.unsupported + '개, 잘못된 URL ' + parsed.invalid + '개.');
+      if (!parsed.files.length) throw new Error('TXT에서 지원하는 Filekeeper 또는 FuckingFast 공유 URL을 찾지 못했습니다. 미지원 ' + parsed.unsupported + '개, 잘못된 URL ' + parsed.invalid + '개.');
       const added = manager.add(parsed.files);
       const identities = new Set(parsed.files.map(file => fileIdentity(file.url)));
       const ids = manager.tasks.filter(task => identities.has(fileIdentity(task.url)) && !['completed','unsupported'].includes(task.state)).map(task => task.id);
@@ -237,6 +240,25 @@ app.whenReady().then(async () => {
         if (partial.state !== 'completed' || await fs.readFile(partial.target, 'utf8') !== 'test') throw new Error('Resume IPC did not complete partial file');
         await manager.reset();
       } finally { manager.resolver = originalResolver; manager.fetchImpl = originalFetch; manager.directory = originalDirectory; }
+      const savedFfResolver = manager.resolver;
+      const ffSessions = [];
+      try {
+        const fixtureSession = { fromPartition: key => {
+          const isolated = session.fromPartition(key); ffSessions.push(isolated);
+          isolated.protocol.handle('https', request => request.url.startsWith('https://dl.fuckingfast.co/')
+            ? new Response('test', { headers: { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="FuckingFast.bin"', 'Content-Length': '4' } })
+            : new Response('<a hx-post="/f/abc123def456/go" onclick="location.href=\'https://dl.fuckingfast.co/d/smoke\'">DOWNLOAD</a>', { headers: { 'Content-Type': 'text/html' } }));
+          return isolated;
+        }};
+        manager.resolver = createFuckingFastResolver({ BrowserWindow, session: fixtureSession, fetchImpl: async (_url, options) => {
+          if (options.headers.Referer !== 'https://fuckingfast.co/abc123def456') throw new Error('FuckingFast download lost original referer');
+          return new Response('test', { headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': '4' } });
+        }});
+        await win.webContents.executeJavaScript(`(async () => { document.getElementById('url-input').value='https://fuckingfast.co/abc123def456'; await addUrl(true); })()`);
+        const ffStarted=Date.now();while(manager.active.size && Date.now()-ffStarted<8000)await new Promise(resolve=>setTimeout(resolve,20));
+        if(manager.tasks[0]?.state!=='completed' || manager.tasks[0]?.filename!=='FuckingFast.bin' || await fs.readFile(manager.tasks[0].target,'utf8')!=='test')throw new Error('FuckingFast native hidden download integration failed: '+manager.tasks[0]?.error);
+        await manager.reset();
+      } finally { manager.resolver=savedFfResolver; for(const isolated of ffSessions)isolated.protocol.unhandle('https'); }
       const retrySettings = await win.webContents.executeJavaScript(`window.downloader.call('retry-settings', 2, 15).then(result => { if (result.ok) render(result.value); return result; })`);
       if (!retrySettings.ok || manager.retryLimit !== 2 || manager.retryDelaySeconds !== 15) throw new Error('Retry settings IPC failed');
       const invalidRetry = await win.webContents.executeJavaScript(`window.downloader.call('retry-settings', 11, 0)`);
@@ -283,7 +305,7 @@ app.whenReady().then(async () => {
         const removed = await win.webContents.executeJavaScript(`window.downloader.call('remove', [...selected]).then(result => { if (result.ok) render(result.value.state); return result; })`);
         if (!removed.ok || removed.value.removed !== 2 || removed.value.preservedCompleted !== 1 || manager.tasks.length) throw new Error('Selected removal IPC failed');
       } finally { dialog.showMessageBox = originalDialog; }
-      console.log('SMOKE_OK: TXT import/encodings/deduplication/cancellation, compact default/small layouts, standalone URLs, unsupported host rejection, retry settings/countdown, partial-file resume UI/IPC, queue selection, removal and reset');
+      console.log('SMOKE_OK: FuckingFast hidden native download/session cleanup, TXT import/encodings/deduplication/cancellation, compact default/small layouts, standalone URLs, unsupported host rejection, retry settings/countdown, partial-file resume UI/IPC, queue selection, removal and reset');
       await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
     } catch (e) { console.error(e); app.exit(1); }
   }
