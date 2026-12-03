@@ -1,7 +1,7 @@
 {
   "name": "dlc-downloader",
   "productName": "DLC Downloader",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "DLC link extraction and concurrent Windows downloads",
   "author": "yidu4you",
   "license": "MIT",

@@ -801,3 +801,167 @@ test('Previously unsupported FuckingFast DLC entries become pending after reload
   await fs.writeFile(stateFile,JSON.stringify({tasks:[{id:'old-ff',url:'https://fuckingfast.co/abc123def456',filename:'old.bin',state:'unsupported'}]}));
   const manager=new DownloadManager({directory:f.dir,stateFile});try{await manager.load();assert.equal(manager.tasks[0].state,'pending');}finally{await manager.shutdown();}
 });
+
+
+test('Fresh Filekeeper HTTP transport preserves redirects, cookies, form bodies and response streaming',async t=>{
+  const {freshFetch}=require('../lib/http-transport.cjs');let sockets=new Set(),form;
+  const server=http.createServer((req,res)=>{
+    sockets.add(req.socket);
+    if(req.url==='/redirect'){res.writeHead(302,{Location:'/data','Set-Cookie':['one=1; Path=/','two=2; Path=/']});res.end();return;}
+    if(req.method==='POST'){req.on('data',b=>form=(form||'')+b);req.on('end',()=>res.end('posted'));return;}
+    res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':'4'});res.end('data');
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(()=>new Promise(r=>server.close(r)));
+  const base='http://127.0.0.1:'+server.address().port;
+  const redirect=await freshFetch(base+'/redirect');assert.equal(redirect.status,302);assert.equal(redirect.headers.get('location'),'/data');assert.equal(redirect.headers.getSetCookie().length,2);await redirect.body.cancel();
+  assert.equal(await(await freshFetch(base+'/data')).text(),'data');
+  assert.equal(await(await freshFetch(base+'/form',{method:'POST',body:new URLSearchParams({op:'download2',id:'abc'})})).text(),'posted');
+  assert.equal(form,'op=download2&id=abc');assert.equal(sockets.size,3);
+});
+
+test('Filekeeper download context preserves Referer, User-Agent, Range and If-Range without leaking cookies to CDN',async()=>{
+  const records=[];
+  const result=await resolveFilekeeper('https://filekeeper.net/abc123def456/File.bin',{withContext:true,userAgent:'Browser-UA',wait:async()=>{},fetchImpl:async(url,options)=>{
+    records.push({url,options});
+    if(url.endsWith('/File.bin'))return new Response(null,{status:302,headers:{Location:'/download','Set-Cookie':'file_code=abc; Path=/'}});
+    if(options.method==='POST')return new Response(null,{status:302,headers:{Location:'https://edge01.fetchio.cc/data'}});
+    if(url.endsWith('/download'))return new Response('<div id="download-countdown" data-countdown="0" data-code="abc"></div>');
+    return new Response('cd',{status:206,headers:{'Content-Range':'bytes 2-3/4'}});
+  }});
+  assert.equal(records[0].options.headers.Cookie,undefined);
+  const signal=new AbortController().signal;
+  await result.fetchImpl(result.url,{signal,headers:{Range:'bytes=2-','If-Range':'"same"'}});
+  const request=records.at(-1);assert.equal(request.options.headers.Referer,'https://filekeeper.net/download');assert.equal(request.options.headers['User-Agent'],'Browser-UA');
+  assert.equal(request.options.headers.Range,'bytes=2-');assert.equal(request.options.headers['If-Range'],'"same"');assert.equal(request.options.signal,signal);assert.equal(request.options.headers.Cookie,undefined);
+  await result.fetchImpl('https://filekeeper.net/data');assert.match(records.at(-1).options.headers.Cookie,/file_code=abc/);
+  await assert.rejects(result.fetchImpl('https://fetchio.cc.evil.example/file'),/지원하지 않는/);
+});
+
+function filekeeperSession(fallback=async()=>{throw Error('Unexpected fallback');}){
+  const sessions=[];
+  return {sessions,fromPartition:()=>{
+    const session={webRequest:{onBeforeSendHeaders(){}},getUserAgent:()=> 'Mozilla/5.0 Browser-UA Electron/45.5.0 DLCDownloader/0.0.3',setUserAgent(){},fetch:fallback,clearStorageData:async()=>{session.cleaned=true;},clearCache:async()=>{}};
+    sessions.push(session);return session;
+  }};
+}
+
+test('Filekeeper changes GET transport on socket failure, preserves abort/headers and never replays POST',async()=>{
+  const {createFilekeeperResolver}=require('../lib/filekeeper.cjs');let fallback=0;
+  const sessions=filekeeperSession(async(_url,options)=>{
+    fallback++;assert.equal(options.redirect,'manual');
+    return new Response('<div id="download-countdown" data-countdown="0" data-code="abc"></div>');
+  });
+  const resolver=createFilekeeperResolver({session:sessions,wait:async()=>{},fetchImpl:async()=>{throw Object.assign(new Error('reset'),{code:'ECONNRESET'});}});
+  await assert.rejects(resolver('https://filekeeper.net/abc123def456/File.bin'),{code:'ECONNRESET'});
+  assert.equal(fallback,1);assert.ok(sessions.sessions[0].cleaned);
+  const controller=new AbortController();controller.abort();await assert.rejects(resolver('https://filekeeper.net/abc123def456/File.bin',{signal:controller.signal}),/abort/i);
+  assert.equal(fallback,1);
+});
+
+async function filekeeperServer(t,{hold=false,ignoreRange=false}={}){
+  const {freshFetch}=require('../lib/http-transport.cjs');const {createFilekeeperResolver}=require('../lib/filekeeper.cjs');
+  const f=await fixture(t);let issued=0,attempts=0;const ranges=[];let pending;
+  const server=http.createServer((req,res)=>{
+    if(req.url.startsWith('/abc123def456')){res.writeHead(302,{Location:'https://filekeeper.net/download','Set-Cookie':'file_code=abc; Path=/'});res.end();return;}
+    if(req.url==='/download'){
+      if(!req.headers.cookie?.includes('file_code=abc')){res.writeHead(403);res.end();return;}
+      if(req.method==='POST'){issued++;res.writeHead(302,{Location:'https://edge01.fetchio.cc/data?token='+issued});res.end();}
+      else res.end('<div id="download-countdown" data-countdown="0" data-code="abc"></div>');return;
+    }
+    if(req.headers.referer!=='https://filekeeper.net/download'||!req.headers['user-agent']?.includes('Browser-UA')){req.socket.destroy();return;}
+    assert.equal(req.headers.cookie,undefined);ranges.push(req.headers.range||'');attempts++;
+    if(attempts===1){res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':'4',ETag:'"same"'});res.write('AB');pending=res;if(!hold)setTimeout(()=>res.destroy(),70);return;}
+    if(ignoreRange){res.writeHead(200,{'Content-Type':'application/octet-stream','Content-Length':'4',ETag:'"same"'});res.end('ABCD');return;}
+    assert.equal(req.headers.range,'bytes=2-');assert.equal(req.headers['if-range'],'"same"');
+    res.writeHead(206,{'Content-Type':'application/octet-stream','Content-Length':'2','Content-Range':'bytes 2-3/4',ETag:'"same"'});res.end('CD');
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));});
+  const base='http://127.0.0.1:'+server.address().port;
+  const sessions=filekeeperSession();
+  const resolver=createFilekeeperResolver({session:sessions,wait:async()=>{},fetchImpl:(url,options)=>{const u=new URL(url);return freshFetch(base+u.pathname+u.search,options);}});
+  return {...f,resolver,ranges,issued:()=>issued,base,sessions};
+}
+
+test('Filekeeper reproduces bare-fetch socket rejection and automatically resumes the same partial with fresh context',async t=>{
+  const f=await filekeeperServer(t);
+  await assert.rejects(fetch(f.base+'/data'),e=>/UND_ERR_SOCKET|ECONNRESET/.test(String(e.cause?.code)));
+  const manager=new DownloadManager({directory:f.dir,resolver:f.resolver,retryDelaySeconds:1});
+  try{
+    manager.add([filekeeperUrlToFile('https://filekeeper.net/abc123def456/File.bin')]);const task=manager.tasks[0];manager.start([task.id]);
+    await settle(manager,()=>task.state==='retry_wait');const target=task.target;assert.equal(await fs.readFile(target+'.part','utf8'),'AB');
+    await settle(manager,()=>task.state==='completed');assert.equal(task.target,target);assert.equal(await fs.readFile(target,'utf8'),'ABCD');
+    assert.equal(f.issued(),2);assert.deepEqual(f.ranges,['','bytes=2-']);assert.equal(task.retryCount,1);assert.ok(f.sessions.sessions.every(s=>s.cleaned));
+  }finally{await manager.shutdown();}
+});
+
+test('Filekeeper pause and app reload preserve partial path and validator through the new transport',async t=>{
+  const f=await filekeeperServer(t,{hold:true}),stateFile=path.join(f.dir,'fk-state.json');
+  let manager=new DownloadManager({directory:f.dir,stateFile,resolver:f.resolver});
+  try{
+    manager.add([filekeeperUrlToFile('https://filekeeper.net/abc123def456/File.bin')]);const id=manager.tasks[0].id;manager.start([id]);
+    await settle(manager,()=>manager.tasks[0].bytes===2);const target=manager.tasks[0].target;await manager.shutdown();
+    assert.equal(await fs.readFile(target+'.part','utf8'),'AB');
+    manager=new DownloadManager({directory:f.dir,stateFile,resolver:f.resolver});await manager.load();assert.equal(manager.tasks[0].target,target);assert.equal(manager.tasks[0].etag,'"same"');
+    await manager.resume([id]);await settle(manager,()=>manager.tasks[0].state==='completed');assert.equal(await fs.readFile(target,'utf8'),'ABCD');assert.equal(f.ranges.at(-1),'bytes=2-');
+  }finally{await manager.shutdown();}
+});
+
+test('Filekeeper new transport never overwrites a partial when its resume response is a full file',async t=>{
+  const f=await filekeeperServer(t,{ignoreRange:true});const manager=new DownloadManager({directory:f.dir,resolver:f.resolver,retryDelaySeconds:1});
+  try{
+    manager.add([filekeeperUrlToFile('https://filekeeper.net/abc123def456/File.bin')]);const task=manager.tasks[0];manager.start([task.id]);
+    await settle(manager,()=>task.state==='failed'&&manager.active.size===0);assert.equal(task.retryCount,1);assert.match(task.error,/처음부터 다시 받지 않습니다/);
+    assert.equal(await fs.readFile(task.target+'.part','utf8'),'AB');await assert.rejects(fs.access(task.target));
+  }finally{await manager.shutdown();}
+});
+
+
+test('Chromium Filekeeper fallback applies controlled headers only to requested URLs in its private session',async()=>{
+  const {createChromiumFetch}=require('../lib/filekeeper.cjs');let hook,seen,cleared=false;
+  const isolated={webRequest:{onBeforeSendHeaders:(filter,callback)=>{if(filter===null){cleared=true;hook=null;}else hook=callback;}},fetch:async(url,options)=>{
+    assert.equal(options.headers.referer,undefined);assert.equal(options.headers['accept-encoding'],undefined);assert.equal(options.headers.range,'bytes=2-');
+    hook({url,requestHeaders:{'User-Agent':'default',Range:'bytes=2-'}},result=>seen=result.requestHeaders);
+    return new Response('CD',{status:206});
+  }};
+  const transport=createChromiumFetch(isolated);
+  await transport('https://edge01.fetchio.cc/data',{headers:{Referer:'https://filekeeper.net/download','User-Agent':'Browser-UA','Accept-Encoding':'identity',Range:'bytes=2-'}});
+  assert.equal(seen.referer,'https://filekeeper.net/download');assert.equal(seen['user-agent'],'Browser-UA');assert.equal(seen['accept-encoding'],'identity');
+  let unrelated;hook({url:'https://unrelated.example/file',requestHeaders:{Original:'kept'}},result=>unrelated=result.requestHeaders);assert.deepEqual(unrelated,{Original:'kept'});
+  transport.dispose();assert.ok(cleared);
+});
+
+test('Fresh Filekeeper response backpressure stops network buffering for a slow destination and cancel closes it',async t=>{
+  const {freshFetch}=require('../lib/http-transport.cjs');let produced=0;const limit=32*1024*1024,chunk=Buffer.alloc(65536,1);
+  const server=http.createServer((_req,res)=>{
+    res.writeHead(200,{'Content-Length':String(limit),'Content-Type':'application/octet-stream'});
+    const send=()=>{while(!res.destroyed&&produced<limit){produced+=chunk.length;if(!res.write(chunk)){res.once('drain',send);return;}}if(!res.destroyed)res.end();};send();
+  });
+  server.listen(0,'127.0.0.1');await once(server,'listening');t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  const response=await freshFetch('http://127.0.0.1:'+server.address().port);
+  await new Promise(resolve=>setTimeout(resolve,70));assert.ok(produced<limit,'A paused consumer must not buffer the full file');
+  await response.body.cancel();
+});
+
+test('Fresh Filekeeper page connection timeout remains eligible for automatic retry',async t=>{
+  const {freshFetch}=require('../lib/http-transport.cjs');const {isRetryable}=require('../lib/errors.cjs');
+  const server=http.createServer(()=>{});server.listen(0,'127.0.0.1');await once(server,'listening');t.after(async()=>{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));});
+  await assert.rejects(freshFetch('http://127.0.0.1:'+server.address().port,{signal:AbortSignal.timeout(30)}),error=>error.code==='ETIMEDOUT'&&isRetryable(error));
+});
+
+
+test('Filekeeper session cookies honor host-only, parent-domain, path and expired scope for CDN downloads',async()=>{
+  const seen=[];
+  const context=await resolveFilekeeper('https://filekeeper.net/abc123def456/File.bin',{withContext:true,wait:async()=>{},fetchImpl:async(url,options)=>{
+    if(url.endsWith('/File.bin')){
+      const h=new Headers({Location:'/download'});
+      for(const cookie of ['host=private; Path=/; Secure','parent=shared; Domain=.filekeeper.net; Path=/; Secure','scoped=page; Path=/download; Secure','expired=gone; Max-Age=0; Path=/','foreign=bad; Domain=fetchio.cc; Path=/'])h.append('Set-Cookie',cookie);
+      return new Response(null,{status:302,headers:h});
+    }
+    if(options.method==='POST')return new Response(null,{status:302,headers:{Location:'https://fs1.filekeeper.net/data'}});
+    if(url.endsWith('/download'))return new Response('<div id="download-countdown" data-countdown="0" data-code="abc"></div>');
+    seen.push(options.headers.Cookie||'');return new Response('file');
+  }});
+  await context.fetchImpl(context.url);assert.equal(seen.at(-1),'parent=shared');
+  await context.fetchImpl('https://filekeeper.net/data');assert.match(seen.at(-1),/host=private/);assert.match(seen.at(-1),/parent=shared/);assert.ok(!/scoped|expired/.test(seen.at(-1)));
+  await context.fetchImpl('https://edge01.fetchio.cc/data');assert.equal(seen.at(-1),'');
+});

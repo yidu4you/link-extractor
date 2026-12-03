@@ -1,8 +1,9 @@
 const { app, BrowserWindow, session, ipcMain, dialog, shell, clipboard } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { decryptDlc, webUrl, filekeeperUrlToFile, sharedUrlToFile, fileIdentity, hostType, resolveFilekeeper } = require('./lib/links.cjs');
+const { decryptDlc, webUrl, filekeeperUrlToFile, sharedUrlToFile, fileIdentity, hostType } = require('./lib/links.cjs');
 const { readUrlListFiles } = require('./lib/url-list.cjs');
+const { createChromiumFetch, createFilekeeperResolver } = require('./lib/filekeeper.cjs');
 const { createFuckingFastResolver } = require('./lib/fuckingfast.cjs');
 const { DownloadManager } = require('./lib/downloads.cjs');
 
@@ -10,6 +11,16 @@ const smoke = process.argv.includes('--smoke-test');
 const smokeDirectory = path.join(process.cwd(), 'test-output');
 if (smoke) app.setPath('userData', path.join(smokeDirectory, 'profile'));
 let win, manager, closing = false, importing = false;
+async function captureSmoke() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await win.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+    try { return (await win.webContents.capturePage()).toPNG(); }
+    catch (error) {
+      if (attempt || !String(error.message || error).includes('UnknownVizError')) throw error;
+      win.webContents.invalidate();
+    }
+  }
+}
 const localPage = path.join(__dirname, 'ui', 'index.html');
 function trusted(event) {
   if (event.sender !== win?.webContents || event.senderFrame !== win?.webContents.mainFrame) throw new Error('요청 출처를 확인할 수 없습니다.');
@@ -23,6 +34,7 @@ function handle(name, fn) {
 }
 app.whenReady().then(async () => {
   manager = new DownloadManager({ directory: path.join(app.getPath('downloads'), 'DLC Downloader'), stateFile: path.join(app.getPath('userData'), 'queue.json') });
+  const resolveFilekeeper = createFilekeeperResolver({ session });
   const resolveFuckingFast = createFuckingFastResolver({ BrowserWindow, session });
   manager.resolver = (url, options) => hostType(url) === 'fuckingfast' ? resolveFuckingFast(url, options) : resolveFilekeeper(url, options);
   await manager.load();
@@ -180,7 +192,7 @@ app.whenReady().then(async () => {
       const text = await win.webContents.executeJavaScript('document.body.innerText');
       if (!text.includes('DLC Downloader') || !text.includes('DLC 가져오기')) throw new Error('UI did not initialize');
       await fs.mkdir(smokeDirectory, { recursive: true });
-      await fs.writeFile(path.join(smokeDirectory, 'app.png'), (await win.webContents.capturePage()).toPNG());
+      await fs.writeFile(path.join(smokeDirectory, 'app.png'), await captureSmoke());
       const urlAdded = await win.webContents.executeJavaScript(`(async () => {
         document.getElementById('url-input').value = 'https://filekeeper.net/abc123def456/Example.zip';
         await addUrl(false);
@@ -240,6 +252,24 @@ app.whenReady().then(async () => {
         if (partial.state !== 'completed' || await fs.readFile(partial.target, 'utf8') !== 'test') throw new Error('Resume IPC did not complete partial file');
         await manager.reset();
       } finally { manager.resolver = originalResolver; manager.fetchImpl = originalFetch; manager.directory = originalDirectory; }
+      const http = require('node:http');
+      const nativeServer = http.createServer((request, response) => {
+        if (request.headers.range !== 'bytes=2-' || request.headers['if-range'] !== '"same"' || request.headers.referer !== 'https://filekeeper.net/download' || request.headers['accept-encoding'] !== 'identity') {
+          response.writeHead(400); response.end('Missing request context'); return;
+        }
+        response.writeHead(206, { 'Content-Type':'application/octet-stream', 'Content-Disposition':'attachment; filename="probe.bin"', 'Content-Length':'2', 'Content-Range':'bytes 2-3/4', 'Set-Cookie':['one=1; Path=/','two=2; Path=/'] }); response.end('CD');
+      });
+      await new Promise(resolve => nativeServer.listen(0,'127.0.0.1',resolve));
+      const nativeSession = session.fromPartition('filekeeper-smoke-' + Date.now());
+      let unexpectedDownloads = 0;
+      nativeSession.on('will-download', event => { event.preventDefault(); unexpectedDownloads++; });
+      const nativeFetch = createChromiumFetch(nativeSession);
+      try {
+        const response = await nativeFetch('http://127.0.0.1:' + nativeServer.address().port, { headers: { Range:'bytes=2-', 'If-Range':'"same"', Referer:'https://filekeeper.net/download', 'Accept-Encoding':'identity' } });
+        if (response.status !== 206 || await response.text() !== 'CD' || response.headers.getSetCookie().length !== 2 || unexpectedDownloads) throw new Error('Filekeeper native Range/context streaming failed');
+      } finally {
+        nativeFetch.dispose(); nativeServer.closeAllConnections(); await new Promise(resolve => nativeServer.close(resolve)); await nativeSession.clearStorageData(); await nativeSession.clearCache();
+      }
       const savedFfResolver = manager.resolver;
       const ffSessions = [];
       try {
@@ -275,7 +305,7 @@ app.whenReady().then(async () => {
       if (!await win.webContents.executeJavaScript(`document.body.textContent.includes('자동 재시도 대기') && document.querySelector('[data-retry-at]').textContent.includes('2/3회')`)) throw new Error('Retry countdown UI did not render');
       if (checked !== '7개 선택') throw new Error('Queue selection rendering failed');
       await win.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-      await fs.writeFile(path.join(smokeDirectory, 'queue.png'), (await win.webContents.capturePage()).toPNG());
+      await fs.writeFile(path.join(smokeDirectory, 'queue.png'), await captureSmoke());
       const originalSize = win.getContentSize();
       for (const size of [originalSize, [960, 650]]) {
         win.setContentSize(...size);
@@ -285,7 +315,7 @@ app.whenReady().then(async () => {
           resolve({ top: queue.top, tableHeight: table.height, bottom: footer.bottom, height: innerHeight, overflow: document.documentElement.scrollWidth > innerWidth });
         })))`);
         if (layout.top > 310 || layout.tableHeight < 200 || layout.bottom > layout.height || layout.overflow) throw new Error('Compact layout leaves too little room: ' + JSON.stringify(layout));
-        await fs.writeFile(path.join(smokeDirectory, size[0] === 960 ? 'compact-small.png' : 'compact.png'), (await win.webContents.capturePage()).toPNG());
+        await fs.writeFile(path.join(smokeDirectory, size[0] === 960 ? 'compact-small.png' : 'compact.png'), await captureSmoke());
       }
       win.setContentSize(...originalSize);
       const originalDialog = dialog.showMessageBox;
@@ -305,7 +335,7 @@ app.whenReady().then(async () => {
         const removed = await win.webContents.executeJavaScript(`window.downloader.call('remove', [...selected]).then(result => { if (result.ok) render(result.value.state); return result; })`);
         if (!removed.ok || removed.value.removed !== 2 || removed.value.preservedCompleted !== 1 || manager.tasks.length) throw new Error('Selected removal IPC failed');
       } finally { dialog.showMessageBox = originalDialog; }
-      console.log('SMOKE_OK: FuckingFast hidden native download/session cleanup, TXT import/encodings/deduplication/cancellation, compact default/small layouts, standalone URLs, unsupported host rejection, retry settings/countdown, partial-file resume UI/IPC, queue selection, removal and reset');
+      console.log('SMOKE_OK: Filekeeper native Range/context streaming, FuckingFast hidden native download/session cleanup, TXT import/encodings/deduplication/cancellation, compact default/small layouts, standalone URLs, unsupported host rejection, retry settings/countdown, partial-file resume UI/IPC, queue selection, removal and reset');
       await manager.shutdown(); closing = true; win.destroy(); app.exit(0);
     } catch (e) { console.error(e); app.exit(1); }
   }

@@ -2,6 +2,12 @@
 
 Windows용 DLC 복호화·직접 다운로드 주소 추출·동시 다운로드 앱입니다.
 
+## 0.0.3 Filekeeper 연결 수정
+
+- Filekeeper는 페이지와 파일 다운로드의 User-Agent·Referer 및 도메인·경로 범위를 지킨 쿠키를 유지하고, 닫힌 연결을 다시 쓰지 않는 전용 HTTP 전송을 사용합니다.
+- 응답 전에 GET/HEAD 소켓 연결이 실패하면 앱의 Chromium 네트워크로 한 번 전환합니다. POST는 임의로 중복 전송하지 않습니다.
+- 파일 수신 도중 끊기면 기존 자동 재시도에서 주소를 새로 받고 같은 부분 파일의 실제 저장 지점부터 이어받습니다. 서버가 이어받기를 거부하면 기존 부분 파일을 보존하고 중단합니다.
+
 ## TXT URL 목록 가져오기
 
 **TXT 가져오기**에서 URL 목록이 담긴 텍스트 파일을 선택합니다. 여러 파일을 한 번에 선택할 수 있습니다. 추가된 항목은 선택된 상태로 목록에 표시되며 **다운로드**로 시작합니다.
@@ -34,7 +40,7 @@ DLC 없이도 앱의 **Filekeeper / FuckingFast URL** 입력란에 파일 공유
 
 자체 코드·에셋은 [MIT License](LICENSE)로 제공합니다. 사용·수정·재배포 시 해당 저작권 및 허락 고지를 보존하세요. 다운로드 대상 콘텐츠의 권리는 이 소프트웨어 라이선스와 별개입니다. [사용 안내](USAGE_NOTICE.md), [제3자 고지](THIRD_PARTY_NOTICES.txt), [소스 안내](THIRD_PARTY_SOURCES.md), [GitHub 정책 검토](POLICY_REVIEW.md)를 참고하세요. GitHub 또는 호스팅 서비스의 공식·승인 제품을 의미하지 않습니다.
 
-앱 하단 **라이선스**에서 동봉된 고지 폴더를 열 수 있으며, Release의 `Licenses-0.0.2.zip`에서도 원문을 받을 수 있습니다. Electron·Chromium·휴대용 래퍼의 개별 라이선스는 앱의 MIT로 대체되지 않습니다.
+앱 하단 **라이선스**에서 동봉된 고지 폴더를 열 수 있으며, Release의 `Licenses-0.0.3.zip`에서도 원문을 받을 수 있습니다. Electron·Chromium·휴대용 래퍼의 개별 라이선스는 앱의 MIT로 대체되지 않습니다.
 
 ## 사용 방법
 
@@ -139,6 +145,8 @@ git push origin v0.0.2
 
 - `lib/fuckingfast.cjs`: 팝업 없는 FuckingFast 주소 발급, 격리 세션 정리와 파일 서버 검증
 - `lib/url-list.cjs`: TXT 인코딩 감지, URL 목록 분리·검증·중복 제거
+- `lib/http-transport.cjs`: 연결 재사용 없는 HTTP 스트리밍과 제한된 버퍼
+- `lib/filekeeper.cjs`: Filekeeper 요청 정보 보존과 격리된 대체 연결
 - `lib/links.cjs`: DLC AES 복호화, XML 파싱, Filekeeper 세션 및 직접 주소 추출
 - `lib/downloads.cjs`: 다운로드 슬롯, 진행률, 일시정지, Range 이어받기, 큐 저장
 - `main.cjs`, `preload.cjs`: Electron IPC 및 OS 파일 선택/저장 대화상자
