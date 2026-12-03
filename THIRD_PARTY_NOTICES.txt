@@ -1,4 +1,4 @@
-Third-party notices for Link Extractor / DLC Downloader 0.0.3
+Third-party notices for Link Extractor / DLC Downloader 0.0.4
 
 The application's own code is MIT licensed; these components retain their own terms.
 See THIRD_PARTY_SOURCES.md for upstream sources. This file is generated from installed production packages and preserved upstream notices.

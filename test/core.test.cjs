@@ -514,22 +514,46 @@ test('Continuous transfer progress still checkpoints resume metadata on disk', a
 });
 
 
-test('Automatic retry waits without occupying a slot and resumes a dropped transfer with a fresh URL', async t => {
-  const f = await fixture(t, { dropFirst: true }); let resolved = 0;
-  const manager = new DownloadManager({ directory: f.dir, retryLimit: 2, retryDelaySeconds: 1, resolver: async () => { resolved++; return f.base + '/file'; } });
+test('Automatic retry keeps its slot so the queue completes in order and resumes with a fresh URL', async t => {
+  const f = await fixture(t, { dropFirst: true }); let resolved = 0; const resolvedOrder = [];
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 2, retryDelaySeconds: 1, resolver: async url => { resolved++; resolvedOrder.push(url.split('/')[3]); return f.base + '/file'; } });
   manager.configure({ concurrency: 1 });
   manager.add(['first', 'next'].map(name => ({ url: 'https://filekeeper.net/' + name + '/file', filename: name + '.bin', size: f.data.length })));
   try {
-    const first = manager.tasks[0]; manager.start(manager.tasks.map(t => t.id));
+    const [first, next] = manager.tasks; manager.start(manager.tasks.map(t => t.id));
     await settle(manager, () => first.bytes > 0); f.disconnect();
     await settle(manager, () => first.state === 'retry_wait');
     const due = first.nextRetryAt;
     assert.equal(first.retryCount, 0); assert.ok(first.bytes > 0); assert.ok(first.resumeAvailable);
-    await settle(manager, () => manager.tasks[1].state === 'completed');
-    assert.equal(first.state, 'retry_wait'); assert.equal(manager.active.size, 0);
+    // The waiting retry holds the only slot: the next file must not start meanwhile.
+    assert.equal(manager.active.size, 0); assert.equal(next.state, 'queued');
     await settle(manager, () => first.state === 'completed');
-    assert.ok(Date.now() >= due); assert.equal(first.retryCount, 1); assert.equal(resolved, 3);
+    assert.ok(Date.now() >= due); assert.equal(first.retryCount, 1);
+    assert.notEqual(next.state, 'completed');
+    await settle(manager, () => next.state === 'completed');
+    assert.deepEqual(resolvedOrder, ['first', 'first', 'next']); assert.equal(resolved, 3);
     assert.ok(f.ranges.some(n => n > 0)); assert.deepEqual(await fs.readFile(first.target), f.data);
+  } finally { await manager.shutdown(); }
+});
+
+test('Automatic retry backs off exponentially and pausing a waiting retry frees its slot', async t => {
+  const f = await fixture(t); let attempts = 0;
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 3, retryDelaySeconds: 1, resolver: async url => {
+    if (url.includes('/other/')) return f.base + '/file';
+    attempts++; throw Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+  } });
+  manager.configure({ concurrency: 1 });
+  manager.add(['flaky', 'other'].map(name => ({ url: 'https://filekeeper.net/' + name + '/file', filename: name + '.bin' })));
+  try {
+    const [flaky, other] = manager.tasks; manager.start(manager.tasks.map(t => t.id));
+    await settle(manager, () => flaky.state === 'retry_wait');
+    let wait = flaky.nextRetryAt - Date.now(); assert.ok(wait > 500 && wait <= 1000, 'first delay ~1s: ' + wait);
+    await settle(manager, () => flaky.state === 'retry_wait' && flaky.retryCount === 1);
+    wait = flaky.nextRetryAt - Date.now(); assert.ok(wait > 1500 && wait <= 2000, 'second delay ~2s: ' + wait);
+    assert.equal(other.state, 'queued');
+    manager.pause([flaky.id]);
+    await settle(manager, () => other.state === 'completed');
+    assert.equal(flaky.state, 'paused'); assert.equal(attempts, 2);
   } finally { await manager.shutdown(); }
 });
 
