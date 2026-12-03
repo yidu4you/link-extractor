@@ -116,14 +116,25 @@ async function removeSelected() {
     }
   } finally { removePending = false; availability(); }
 }
+function fitUrlInput() { const box = $('url-input'); box.style.height = ''; box.style.height = Math.min(box.scrollHeight + 2, 110) + 'px'; }
+$('url-input').addEventListener('input', fitUrlInput);
+// Enter adds like the old single-line field; Shift+Enter keeps a manual line break.
+$('url-input').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); $('url-form').requestSubmit(); } });
 async function addUrl(startDownload) {
   if (addingUrl || importingDlc || resetPending || state.resetting) return;
   addingUrl = true; availability();
   try {
     const result = await call('add-url', $('url-input').value, startDownload);
+    if (result.multiple) {
+      for (const id of result.ids) selected.add(id);
+      render(result.state); $('url-input').value = ''; fitUrlInput();
+      const skipped = ['중복 ' + result.duplicates + '개', '미지원 ' + result.unsupported + '개', '잘못된 URL ' + result.invalid + '개'];
+      notice(result.added + '개 추가 · ' + skipped.join(' · ') + ' 제외.' + (startDownload ? ' 다운로드 대기열에 등록했습니다.' : ' 선택한 항목을 다운로드할 수 있습니다.'));
+      return;
+    }
     const task = result.state.tasks.find(t => t.id === result.id);
     if (task?.state !== 'completed') selected.add(result.id);
-    render(result.state); $('url-input').value = '';
+    render(result.state); $('url-input').value = ''; fitUrlInput();
     notice(task?.state === 'completed' ? '이미 다운로드가 완료된 파일입니다.' : startDownload ? '파일을 다운로드 대기열에 등록했습니다.' : result.added ? '파일을 목록에 추가했습니다. 선택 후 다운로드를 누르세요.' : '이미 목록에 있는 파일입니다.');
   } finally { addingUrl = false; availability(); $('url-input').focus(); }
 }

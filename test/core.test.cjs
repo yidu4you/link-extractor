@@ -210,7 +210,12 @@ test('Queue enforces concurrency, pauses, resumes after reload, and preserves ex
   manager.add([0,1,2].map(i => ({ url: `https://filekeeper.net/code${i}/test.bin`, filename: 'test.bin', size: f.data.length })));
   await fs.writeFile(path.join(f.dir, 'test.bin'), 'existing');
   manager.start(manager.tasks.map(t => t.id));
-  await settle(manager, () => manager.tasks.some(t => t.bytes > 20000));
+  // Wait for bytes that actually reached disk, not just bytes counted in memory.
+  for (const deadline = Date.now() + 7000; ; await new Promise(r => setTimeout(r, 15))) {
+    const sizes = await Promise.all(manager.tasks.filter(t => t.target).map(t => fs.stat(t.target + '.part').then(s => s.size, () => 0)));
+    if (sizes.some(n => n > 20000)) break;
+    if (Date.now() > deadline) throw new Error('No partial data reached disk');
+  }
   await manager.shutdown();
   const partial = manager.tasks.filter(t => t.target); assert.ok(partial.length >= 1);
   manager = new DownloadManager({ retryLimit: 0, directory: f.dir, stateFile, resolver: async () => f.base + '/file' });
@@ -554,6 +559,100 @@ test('Automatic retry backs off exponentially and pausing a waiting retry frees 
     manager.pause([flaky.id]);
     await settle(manager, () => other.state === 'completed');
     assert.equal(flaky.state, 'paused'); assert.equal(attempts, 2);
+  } finally { await manager.shutdown(); }
+});
+
+test('A download received in full completes even if the connection drops after the last byte', async t => {
+  const f = await fixture(t); const data = Buffer.from('complete-data');
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 0, resolver: async () => 'https://example.test/full.bin', fetchImpl: async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(data)); setTimeout(() => controller.error(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })), 20); }
+  }), { headers: { 'Content-Length': String(data.length) } }) });
+  manager.add([{ url: 'https://filekeeper.net/fullclose/full.bin', filename: 'full.bin', size: data.length }]);
+  try {
+    const task = manager.tasks[0]; manager.start([task.id]);
+    await settle(manager, () => !manager.active.size && ['completed','failed'].includes(task.state));
+    assert.equal(task.state, 'completed', task.error); assert.deepEqual(await fs.readFile(task.target), data);
+    await assert.rejects(fs.stat(task.target + '.part'), { code: 'ENOENT' });
+  } finally { await manager.shutdown(); }
+});
+
+test('A 416 answer to a resume request completes an already full partial file', async t => {
+  const f = await fixture(t);
+  for (const headers of [{}, { 'content-range': 'bytes */4' }]) {
+    const target = path.join(f.dir, 'full416-' + Object.keys(headers).length + '.bin');
+    await fs.writeFile(target + '.part', 'abcd');
+    const manager = new DownloadManager({ directory: f.dir, retryLimit: 0, resolver: async () => 'https://example.test/full.bin', fetchImpl: async (_url, options) => {
+      assert.equal(options.headers.Range, 'bytes=4-'); return new Response(null, { status: 416, headers });
+    } });
+    // Size unknown (short link) or 0: the server's 416 is the only signal that nothing is left.
+    manager.tasks.push({ id: 'x', url: 'https://filekeeper.net/full416abcde/x.bin', filename: path.basename(target), state: 'failed', mode: 'download', target, size: 0, bytes: 4, error: '', retryCount: 0, destinationDirectory: f.dir });
+    try {
+      manager.start(['x']); await settle(manager, () => !manager.active.size && ['completed','failed'].includes(manager.tasks[0].state));
+      assert.equal(manager.tasks[0].state, 'completed', manager.tasks[0].error); assert.equal(await fs.readFile(target, 'utf8'), 'abcd');
+    } finally { await manager.shutdown(); }
+  }
+  const target = path.join(f.dir, 'shrunk.bin'); await fs.writeFile(target + '.part', 'abcd');
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 0, resolver: async () => 'https://example.test/full.bin', fetchImpl: async () => new Response(null, { status: 416, headers: { 'content-range': 'bytes */3' } }) });
+  manager.tasks.push({ id: 'y', url: 'https://filekeeper.net/shrunk12345a/x.bin', filename: 'shrunk.bin', state: 'failed', mode: 'download', target, size: 0, bytes: 4, error: '', retryCount: 0, destinationDirectory: f.dir });
+  try {
+    manager.start(['y']); await settle(manager, () => !manager.active.size && manager.tasks[0].state === 'failed');
+    assert.match(manager.tasks[0].error, /416/);
+  } finally { await manager.shutdown(); }
+});
+
+test('A DLC size that is slightly too small does not abort a download the server sends in full', async t => {
+  const f = await fixture(t); const data = Buffer.from('0123456789');
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 0, resolver: async () => 'https://example.test/x.bin', fetchImpl: async () => new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(data)); c.close(); } })) });
+  manager.add([{ url: 'https://filekeeper.net/dlcsmall123/x.bin', filename: 'x.bin', size: 8 }]);
+  try {
+    const task = manager.tasks[0]; manager.start([task.id]);
+    await settle(manager, () => !manager.active.size && ['completed','failed'].includes(task.state));
+    assert.equal(task.state, 'completed', task.error); assert.deepEqual(await fs.readFile(task.target), data);
+  } finally { await manager.shutdown(); }
+});
+
+test('A busy .part after finalizing does not fail a finished download', async t => {
+  const f = await fixture(t), fsPromises = require('node:fs').promises, originalUnlink = fsPromises.unlink;
+  fsPromises.unlink = async file => { if (String(file).endsWith('busy.bin.part')) throw Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' }); return originalUnlink(file); };
+  t.after(() => { fsPromises.unlink = originalUnlink; });
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 0, resolver: async () => f.base + '/file' });
+  manager.unlinkAttempts = 2;
+  manager.add([{ url: 'https://filekeeper.net/busypart/busy.bin', filename: 'busy.bin', size: f.data.length }]);
+  try {
+    const task = manager.tasks[0]; manager.start([task.id]);
+    await settle(manager, () => !manager.active.size && ['completed','failed'].includes(task.state));
+    assert.equal(task.state, 'completed', task.error); assert.deepEqual(await fs.readFile(task.target), f.data);
+    assert.equal(task.leftoverPart, task.target + '.part'); assert.match(task.resumeNote, /\.part/);
+  } finally { fsPromises.unlink = originalUnlink; await manager.shutdown(); }
+});
+
+test('Retrying a task that was already received in full completes without a new request', async t => {
+  const f = await fixture(t);
+  for (const layout of ['linked', 'part-only', 'target-only']) {
+    const target = path.join(f.dir, layout + '.bin');
+    await fs.writeFile(target + '.part', f.data);
+    if (layout !== 'part-only') await fs.link(target + '.part', target);
+    if (layout === 'target-only') await fs.unlink(target + '.part');
+    let requests = 0;
+    const manager = new DownloadManager({ directory: f.dir, retryLimit: 0, resolver: async () => f.base + '/file', fetchImpl: async () => { requests++; throw new Error('must not download again'); } });
+    manager.tasks.push({ id: layout, url: 'https://filekeeper.net/' + layout + 'aaaa/x.bin', filename: layout + '.bin', state: 'failed', mode: 'download', target, size: f.data.length, total: f.data.length, bytes: f.data.length, error: '', retryCount: 0, destinationDirectory: f.dir });
+    try {
+      const task = manager.tasks[0]; manager.start([task.id]);
+      await settle(manager, () => !manager.active.size && ['completed','failed'].includes(task.state));
+      assert.equal(task.state, 'completed', layout + ': ' + task.error); assert.equal(requests, 0, layout);
+      assert.deepEqual(await fs.readFile(target), f.data); await assert.rejects(fs.stat(target + '.part'), { code: 'ENOENT' });
+    } finally { await manager.shutdown(); }
+  }
+});
+
+test('A different file already at the target name is still never overwritten', async t => {
+  const f = await fixture(t), target = path.join(f.dir, 'other.bin');
+  await fs.writeFile(target, 'someone else'); await fs.writeFile(target + '.part', '');
+  const manager = new DownloadManager({ directory: f.dir, retryLimit: 0, resolver: async () => f.base + '/file' });
+  manager.tasks.push({ id: 'o', url: 'https://filekeeper.net/otherfile123/x.bin', filename: 'other.bin', state: 'failed', mode: 'download', target, size: f.data.length, bytes: 0, error: '', retryCount: 0, destinationDirectory: f.dir });
+  try {
+    manager.start(['o']); await settle(manager, () => !manager.active.size && manager.tasks[0].state === 'failed');
+    assert.match(manager.tasks[0].error, /같은 이름/); assert.equal(await fs.readFile(target, 'utf8'), 'someone else');
   } finally { await manager.shutdown(); }
 });
 

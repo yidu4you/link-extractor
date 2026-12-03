@@ -2,7 +2,7 @@ const { app, BrowserWindow, session, ipcMain, dialog, shell, clipboard } = requi
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { decryptDlc, webUrl, filekeeperUrlToFile, sharedUrlToFile, fileIdentity, hostType } = require('./lib/links.cjs');
-const { readUrlListFiles } = require('./lib/url-list.cjs');
+const { readUrlListFiles, parseUrlList } = require('./lib/url-list.cjs');
 const { createChromiumFetch, createFilekeeperResolver } = require('./lib/filekeeper.cjs');
 const { createFuckingFastResolver } = require('./lib/fuckingfast.cjs');
 const { DownloadManager } = require('./lib/downloads.cjs');
@@ -49,6 +49,17 @@ app.whenReady().then(async () => {
   handle('add-url', (value, startDownload = false) => {
     if (typeof startDownload !== 'boolean') throw new Error('올바르지 않은 다운로드 요청입니다.');
     manager.assertNotResetting();
+    const text = typeof value === 'string' ? value.trim() : '';
+    // Several links (or pasted TXT contents) go through the same parser as TXT import.
+    if ((text.match(/https?:\/\//gi) || []).length > 1 || /[\r\n]/.test(text)) {
+      const parsed = parseUrlList(text);
+      if (!parsed.files.length) throw new Error('붙여넣은 내용에서 지원하는 Filekeeper 또는 FuckingFast 공유 URL을 찾지 못했습니다. 미지원 ' + parsed.unsupported + '개, 잘못된 URL ' + parsed.invalid + '개.');
+      const added = manager.add(parsed.files);
+      const identities = new Set(parsed.files.map(file => fileIdentity(file.url)));
+      const ids = manager.tasks.filter(task => identities.has(fileIdentity(task.url)) && !['completed','unsupported'].includes(task.state)).map(task => task.id);
+      if (startDownload && ids.length) manager.start(ids, 'download');
+      return { multiple: true, added, ids, duplicates: parsed.duplicates + parsed.files.length - added, unsupported: parsed.unsupported, invalid: parsed.invalid, state: manager.snapshot() };
+    }
     const file = sharedUrlToFile(value);
     const added = manager.add([file]);
     const task = manager.tasks.find(t => fileIdentity(t.url) === fileIdentity(file.url));
@@ -203,6 +214,12 @@ app.whenReady().then(async () => {
       if (urlAdded.rows !== 1 || urlAdded.duplicate !== 0 || !urlAdded.invalidRejected) throw new Error('Standalone URL input validation or deduplication failed');
       const rejectedHost = await win.webContents.executeJavaScript(`window.downloader.call('add-url', 'https://datanodes.to/abc123def456', true)`);
       if (rejectedHost.ok || manager.tasks.length !== 1) throw new Error('Unsupported host was accepted');
+      const pasted = await win.webContents.executeJavaScript(`(async () => {
+        document.getElementById('url-input').value = 'https://filekeeper.net/paste1abc234/a.zip\\nhttps://fuckingfast.co/paste2abc345#b.zip https://datanodes.to/abc123def456';
+        await addUrl(false);
+        return { count: state.tasks.length, notice: document.getElementById('notice').textContent, cleared: document.getElementById('url-input').value === '' };
+      })()`);
+      if (pasted.count !== 3 || !pasted.cleared || !pasted.notice.includes('2개 추가') || !pasted.notice.includes('미지원 1개')) throw new Error('Multi-URL paste failed: ' + JSON.stringify(pasted));
       await manager.reset();
       const originalOpenDialog = dialog.showOpenDialog;
       try {

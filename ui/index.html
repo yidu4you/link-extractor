@@ -13,7 +13,7 @@
     <div class="brand"><img class="app-icon" src="../assets/icon.svg" alt=""><span>LINK<br><b>EXTRACTOR</b></span></div>
     <div class="workspace-label">WORKSPACE</div>
     <button class="nav active">↙ <span>다운로드 큐</span><span id="nav-count">0</span></button>
-    <div class="sidebar-bottom"><span class="status-dot"></span> Filekeeper · FuckingFast<br><small>DLC Downloader · v0.0.4</small></div>
+    <div class="sidebar-bottom"><span class="status-dot"></span> Filekeeper · FuckingFast<br><small>DLC Downloader · v0.0.5</small></div>
   </aside>
   <main>
     <header><div><h1>DLC Downloader</h1><p>DLC · TXT 목록 · 파일 공유 URL</p></div><div class="import-actions"><button id="import-txt">TXT 가져오기</button><button id="import" class="primary">＋ DLC 가져오기</button></div></header>
@@ -24,9 +24,9 @@
       <div><span>전체 속도</span><strong id="speed">0 <small>B/s</small></strong></div>
     </section>
     <form id="url-form" class="url-entry">
-      <div class="url-field"><label for="url-input">Filekeeper / FuckingFast URL</label><input id="url-input" type="text" inputmode="url" autocomplete="off" spellcheck="false" maxlength="8192" placeholder="https://filekeeper.net/... 또는 https://fuckingfast.co/..." aria-describedby="url-hint"></div>
+      <div class="url-field"><label for="url-input">Filekeeper / FuckingFast URL</label><textarea id="url-input" rows="1" inputmode="url" autocomplete="off" spellcheck="false" maxlength="4000000" placeholder="https://filekeeper.net/... 또는 https://fuckingfast.co/... (여러 개·TXT 내용 붙여넣기 가능)" aria-describedby="url-hint"></textarea></div>
       <div class="url-actions"><button id="url-add" type="submit">목록에 추가</button><button id="url-download" type="button" class="primary">추가 후 다운로드</button></div>
-      <p id="url-hint">원본 파일 공유 링크를 넣으세요. /download 주소는 추가할 수 없습니다.</p>
+      <p id="url-hint">원본 파일 공유 링크를 넣으세요. 여러 링크나 TXT 내용을 한 번에 붙여넣을 수 있습니다(Enter: 추가, Shift+Enter: 줄바꿈). /download 주소는 추가할 수 없습니다.</p>
     </form>
     <section class="settings">
       <div class="folder"><span class="setting-label">저장 위치</span><button id="directory" title="저장 폴더 변경"><span id="directory-value">불러오는 중…</span><span>변경 ↗</span></button></div>
