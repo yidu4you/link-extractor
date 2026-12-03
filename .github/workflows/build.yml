@@ -104,7 +104,12 @@ jobs:
             echo '이미 존재하는 릴리즈는 덮어쓰지 않습니다.' >&2
             exit 1
           fi
-          existing_sha=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha 2>/dev/null || true)
+          # Matching refs returns an empty list for a new tag; failed API output is not a SHA.
+          existing_ref=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" --jq ".[] | select(.ref == \"refs/tags/$RELEASE_TAG\") | .ref")
+          existing_sha=''
+          if [[ -n "$existing_ref" ]]; then
+            existing_sha=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)
+          fi
           if [[ -n "$existing_sha" && "$existing_sha" != "$RELEASE_SHA" && "$REPLACE_EXISTING" != true ]]; then
             echo '동일한 태그가 다른 커밋을 가리킵니다.' >&2
             exit 1
